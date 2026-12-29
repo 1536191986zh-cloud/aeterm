@@ -1434,16 +1434,26 @@ fn map_winit_key(key: &Key, mods: Modifiers) -> Option<KeyInput> {
 }
 
 fn init_gpu(window: Arc<Window>, config: &AppConfig) -> Result<GpuState> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-        Box::new(Arc::clone(&window)),
-    ));
-    let surface = instance.create_surface(Arc::clone(&window))?;
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: Some(&surface),
-        force_fallback_adapter: false,
-        apply_limit_buckets: false,
-    }))?;
+    let try_backend = |backends: wgpu::Backends| -> Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
+        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(&window)));
+        desc.backends = backends;
+        let instance = wgpu::Instance::new(desc);
+        let surface = instance.create_surface(Arc::clone(&window))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))?;
+        Ok((surface, adapter))
+    };
+
+    // Prefer DX12 on Windows 11 so swapchains expose PreMultiplied alpha for real Mica/Acrylic.
+    let (surface, adapter) = try_backend(wgpu::Backends::DX12)
+        .or_else(|err| {
+            warn!(%err, "DX12 adapter unavailable, falling back to all wgpu backends");
+            try_backend(wgpu::Backends::all())
+        })?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("aeterm-device"),
         ..Default::default()

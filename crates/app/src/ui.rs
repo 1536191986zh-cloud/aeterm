@@ -87,6 +87,21 @@ pub fn configure_egui_fonts(ctx: &Context) {
             break;
         }
     }
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+        fonts
+            .font_data
+            .insert("win_sym".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("win_sym".to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("win_sym".to_owned());
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -126,7 +141,7 @@ pub fn draw_chrome(
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 if ui
-                    .button(if input.show_sidebar { "◧" } else { "☰" })
+                    .button("≡")
                     .on_hover_text("Toggle workspace sidebar (Ctrl+B)")
                     .clicked()
                 {

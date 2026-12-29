@@ -2,8 +2,8 @@ use aeterm_core::FontConfig;
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
 };
-use std::collections::HashMap;
-use tracing::warn;
+use std::collections::{HashMap, HashSet};
+use tracing::{info, warn};
 
 pub const ATLAS_SIZE: u32 = 2048;
 
@@ -33,10 +33,17 @@ pub struct CellMetrics {
     pub font_size_px: f32,
 }
 
+struct ResolvedFonts {
+    primary_mono: Option<String>,
+    nerd_font: Option<String>,
+    cjk_font: Option<String>,
+}
+
 pub struct GlyphAtlas {
     font_system: FontSystem,
     swash_cache: SwashCache,
     font_config: FontConfig,
+    resolved: ResolvedFonts,
     scale_factor: f32,
     metrics: CellMetrics,
     cache: HashMap<GlyphKey, Option<GlyphEntry>>,
@@ -52,12 +59,14 @@ impl GlyphAtlas {
         let mut font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
         let scale_factor = scale_factor.max(0.5);
-        let metrics = compute_cell_metrics(&mut font_system, &font_config, scale_factor);
+        let resolved = resolve_fonts(&mut font_system, &font_config);
+        let metrics = compute_cell_metrics(&mut font_system, &font_config, &resolved, scale_factor);
 
         Self {
             font_system,
             swash_cache,
             font_config,
+            resolved,
             scale_factor,
             metrics,
             cache: HashMap::new(),
@@ -76,6 +85,7 @@ impl GlyphAtlas {
     pub fn update_font(&mut self, font_config: FontConfig, scale_factor: f32) -> bool {
         let scale_factor = scale_factor.max(0.5);
         let changed = self.font_config.family != font_config.family
+            || self.font_config.fallback_families != font_config.fallback_families
             || (self.font_config.size - font_config.size).abs() > 0.01
             || (self.font_config.line_height - font_config.line_height).abs() > 0.01
             || (self.scale_factor - scale_factor).abs() > 0.01;
@@ -84,7 +94,13 @@ impl GlyphAtlas {
         }
         self.font_config = font_config;
         self.scale_factor = scale_factor;
-        self.metrics = compute_cell_metrics(&mut self.font_system, &self.font_config, scale_factor);
+        self.resolved = resolve_fonts(&mut self.font_system, &self.font_config);
+        self.metrics = compute_cell_metrics(
+            &mut self.font_system,
+            &self.font_config,
+            &self.resolved,
+            scale_factor,
+        );
         self.clear();
         true
     }
@@ -142,15 +158,25 @@ impl GlyphAtlas {
         let weight = if bold { Weight::BOLD } else { Weight::NORMAL };
         let style = if italic { Style::Italic } else { Style::Normal };
         let family = if is_pua_nerd_font(ch) {
-            // Prefer configured Nerd Font family when available for PUA icons.
-            self.font_config
-                .fallback_families
-                .iter()
-                .find(|f| f.to_ascii_lowercase().contains("nerd"))
-                .map(|s| Family::Name(s.as_str()))
+            self.resolved
+                .nerd_font
+                .as_deref()
+                .or(self.resolved.primary_mono.as_deref())
+                .map(Family::Name)
                 .unwrap_or(Family::Monospace)
+        } else if wide || is_cjk(ch) {
+            self.resolved
+                .cjk_font
+                .as_deref()
+                .or(self.resolved.primary_mono.as_deref())
+                .map(Family::Name)
+                .unwrap_or(Family::SansSerif)
         } else {
-            Family::Name(self.font_config.family.as_str())
+            self.resolved
+                .primary_mono
+                .as_deref()
+                .map(Family::Name)
+                .unwrap_or(Family::Monospace)
         };
 
         let attrs = Attrs::new().family(family).weight(weight).style(style);
@@ -258,6 +284,14 @@ impl GlyphAtlas {
                 offset_x = (cell_w - draw_w) * 0.5;
                 offset_y = (max_h - draw_h) * 0.5;
             }
+        } else if wide && draw_w > max_w {
+            let scale = (max_w / draw_w).min(1.0);
+            draw_w *= scale;
+            draw_h *= scale;
+            offset_x = (max_w - draw_w) * 0.5;
+            offset_y = (max_h - draw_h) * 0.5;
+        } else if wide {
+            offset_x = offset_x.max(0.0);
         }
 
         Some(GlyphEntry {
@@ -277,29 +311,151 @@ fn is_pua_nerd_font(ch: char) -> bool {
         || (0x100000..=0x10FFFD).contains(&c)
 }
 
+fn is_cjk(ch: char) -> bool {
+    let c = ch as u32;
+    (0x2E80..=0x9FFF).contains(&c)
+        || (0xF900..=0xFAFF).contains(&c)
+        || (0xFF00..=0xFFEF).contains(&c)
+        || (0x20000..=0x2FA1F).contains(&c)
+}
+
+fn is_known_mono_name(name_lower: &str) -> bool {
+    name_lower.contains("mono")
+        || name_lower.contains("consolas")
+        || name_lower.contains("courier")
+        || name_lower.contains("cascadia")
+        || name_lower.contains("nerd font")
+}
+
+fn resolve_fonts(font_system: &mut FontSystem, cfg: &FontConfig) -> ResolvedFonts {
+    // Map lowercase family name -> canonical family name stored in fontdb.
+    let mut families: HashMap<String, String> = HashMap::new();
+    let mut mono_families: HashSet<String> = HashSet::new();
+
+    for face in font_system.db().faces() {
+        for (name, _) in &face.families {
+            let lower = name.to_ascii_lowercase();
+            families.entry(lower.clone()).or_insert_with(|| name.clone());
+            if face.monospaced || is_known_mono_name(&lower) {
+                mono_families.insert(lower);
+            }
+        }
+    }
+
+    let lookup = |candidate: &str| -> Option<String> {
+        families.get(&candidate.to_ascii_lowercase()).cloned()
+    };
+
+    let builtin_mono = [
+        "Cascadia Mono",
+        "Cascadia Code",
+        "JetBrainsMono Nerd Font Mono",
+        "JetBrains Mono",
+        "Consolas",
+        "Courier New",
+    ];
+
+    let primary_mono = lookup(&cfg.family)
+        .or_else(|| {
+            cfg.fallback_families.iter().find_map(|f| {
+                let lower = f.to_ascii_lowercase();
+                if mono_families.contains(&lower) {
+                    families.get(&lower).cloned()
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| builtin_mono.iter().find_map(|c| lookup(c)));
+
+    if let Some(ref mono) = primary_mono {
+        font_system.db_mut().set_monospace_family(mono);
+    }
+
+    let nerd_font = cfg.fallback_families.iter().find_map(|f| {
+        let lower = f.to_ascii_lowercase();
+        if lower.contains("nerd") || lower.contains("symbols") {
+            families.get(&lower).cloned()
+        } else {
+            None
+        }
+    });
+
+    let builtin_cjk = [
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "SimHei",
+        "DengXian",
+        "SimSun",
+    ];
+    let cjk_font = cfg
+        .fallback_families
+        .iter()
+        .find_map(|f| {
+            let lower = f.to_ascii_lowercase();
+            if lower.contains("yahei")
+                || lower.contains("hei")
+                || lower.contains("song")
+                || lower.contains("sun")
+                || lower.contains("noto sans cjk")
+                || lower.contains("sarasa")
+                || lower.contains("dengxian")
+            {
+                families.get(&lower).cloned()
+            } else {
+                None
+            }
+        })
+        .or_else(|| builtin_cjk.iter().find_map(|c| lookup(c)));
+
+    ResolvedFonts {
+        primary_mono,
+        nerd_font,
+        cjk_font,
+    }
+}
+
 fn compute_cell_metrics(
     font_system: &mut FontSystem,
     cfg: &FontConfig,
+    resolved: &ResolvedFonts,
     scale_factor: f32,
 ) -> CellMetrics {
     let font_size_px = (cfg.size * scale_factor).max(8.0).round();
-    let line_height_px = (font_size_px * cfg.line_height.max(1.0)).ceil();
+    let line_height_px = (font_size_px * cfg.line_height.max(1.0))
+        .round()
+        .max(font_size_px + 2.0);
 
     let mut buffer = Buffer::new(font_system, Metrics::new(font_size_px, line_height_px));
     buffer.set_size(Some(font_size_px * 4.0), Some(line_height_px * 2.0));
-    let attrs = Attrs::new().family(Family::Name(cfg.family.as_str()));
-    buffer.set_text("M", &attrs, Shaping::Advanced, None);
+    let family = resolved
+        .primary_mono
+        .as_deref()
+        .map(Family::Name)
+        .unwrap_or(Family::Monospace);
+    let attrs = Attrs::new().family(family);
+    buffer.set_text("0", &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(font_system, false);
 
-    let measured_w = buffer
+    let (measured_w, run_line_y) = buffer
         .layout_runs()
         .next()
-        .and_then(|r| r.glyphs.first().map(|g| g.w))
-        .unwrap_or(font_size_px * 0.6);
+        .map(|r| (r.glyphs.first().map(|g| g.w), r.line_y))
+        .unwrap_or((None, line_height_px * 0.78));
 
-    let width = measured_w.ceil().max(4.0);
+    let width = measured_w.unwrap_or(font_size_px * 0.55).round().max(4.0);
     let height = line_height_px.max(8.0);
-    let ascent = (line_height_px * 0.78).round();
+    let ascent = run_line_y.round().clamp(font_size_px * 0.6, height - 1.0);
+
+    info!(
+        primary = ?resolved.primary_mono,
+        cjk = ?resolved.cjk_font,
+        nerd = ?resolved.nerd_font,
+        cell_w = width,
+        cell_h = height,
+        ascent,
+        "Resolved terminal fonts"
+    );
 
     CellMetrics {
         width,
@@ -320,5 +476,25 @@ mod tests {
         assert!(m.width >= 4.0 && m.width <= 32.0);
         assert!(m.height >= 10.0 && m.height <= 48.0);
         let _ = atlas.get_or_rasterize('A', false, false, false);
+    }
+
+    #[test]
+    fn resolves_true_monospace_and_compact_cell_width() {
+        let mut atlas = GlyphAtlas::new(FontConfig::default(), 1.0);
+        let m = atlas.metrics();
+        assert!(
+            m.width <= 10.5,
+            "Expected true monospace cell width <= 10.5 at 14px, got {} (resolved {:?})",
+            m.width,
+            atlas.resolved.primary_mono
+        );
+        assert!(
+            atlas.get_or_rasterize('A', false, false, false).is_some(),
+            "Expected ASCII 'A' to rasterize"
+        );
+        assert!(
+            atlas.get_or_rasterize('中', false, false, true).is_some(),
+            "Expected CJK '中' to rasterize"
+        );
     }
 }
