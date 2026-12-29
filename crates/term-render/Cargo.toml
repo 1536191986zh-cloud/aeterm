@@ -1,0 +1,12 @@
+[package]
+name = "aeterm-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aeterm-core.workspace = true
+bytemuck.workspace = true
+cosmic-text.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

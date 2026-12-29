@@ -1,0 +1,587 @@
+use crate::config::ThemeConfig;
+use crate::session::SessionId;
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CellFlags {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+    pub dim: bool,
+    pub inverse: bool,
+    pub wide: bool,
+    pub wide_spacer: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderCell {
+    pub ch: char,
+    pub fg: [u8; 3],
+    pub bg: [u8; 3],
+    pub flags: CellFlags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShapeSnapshot {
+    Block,
+    Underline,
+    Beam,
+    HollowBlock,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CursorSnapshot {
+    pub col: usize,
+    pub line: usize,
+    pub shape: CursorShapeSnapshot,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderSnapshot {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<RenderCell>,
+    pub cursor: CursorSnapshot,
+    pub display_offset: usize,
+    pub title: String,
+    pub cwd: PathBuf,
+}
+
+struct TermSize {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for TermSize {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+pub type PtyWriteFn = Arc<dyn Fn(Vec<u8>) + Send + Sync + 'static>;
+pub type WakeupFn = Arc<dyn Fn() + Send + Sync + 'static>;
+pub type ClipboardStoreFn = Arc<dyn Fn(String) + Send + Sync + 'static>;
+
+#[derive(Clone)]
+struct TermSharedState {
+    title: String,
+    default_title: String,
+    cwd: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct TermEventProxy {
+    pty_write: PtyWriteFn,
+    wakeup: WakeupFn,
+    clipboard_store: ClipboardStoreFn,
+    shared: Arc<Mutex<TermSharedState>>,
+}
+
+impl EventListener for TermEventProxy {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(title) => {
+                self.shared.lock().title = title;
+                (self.wakeup)();
+            }
+            Event::ResetTitle => {
+                let mut s = self.shared.lock();
+                s.title = s.default_title.clone();
+                (self.wakeup)();
+            }
+            // CRITICAL: Forward DSR / terminal queries back to ConPTY so PowerShell & TUIs never hang.
+            Event::PtyWrite(text) => {
+                (self.pty_write)(text.into_bytes());
+            }
+            Event::ClipboardStore(_, text) => {
+                (self.clipboard_store)(text);
+            }
+            Event::Wakeup => {
+                (self.wakeup)();
+            }
+            Event::Bell => {
+                (self.wakeup)();
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct TerminalSession {
+    pub session_id: SessionId,
+    term: Mutex<Term<TermEventProxy>>,
+    processor: Mutex<Processor>,
+    shared: Arc<Mutex<TermSharedState>>,
+    cols: Mutex<usize>,
+    rows: Mutex<usize>,
+    osc_tail: Mutex<OscCwdScanner>,
+}
+
+/// Lightweight byte-stream scanner for OSC 9;9;<cwd> and OSC 7;file://... so live CWD
+/// stays synchronized even though `alacritty_terminal` drops unknown OSC codes.
+#[derive(Default)]
+struct OscCwdScanner {
+    state: u8, // 0=normal, 1=saw ESC, 2=in OSC, 3=in OSC saw ESC
+    buf: Vec<u8>,
+}
+
+impl OscCwdScanner {
+    fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
+        let mut latest = None;
+        for &b in bytes {
+            match self.state {
+                0 => {
+                    if b == 0x1b {
+                        self.state = 1;
+                    }
+                }
+                1 => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.state = 2;
+                    } else if b != 0x1b {
+                        self.state = 0;
+                    }
+                }
+                2 => {
+                    if b == 0x07 {
+                        if let Some(p) = parse_cwd_osc(&self.buf) {
+                            latest = Some(p);
+                        }
+                        self.buf.clear();
+                        self.state = 0;
+                    } else if b == 0x1b {
+                        self.state = 3;
+                    } else if self.buf.len() < 1024 {
+                        self.buf.push(b);
+                    } else {
+                        self.buf.clear();
+                        self.state = 0;
+                    }
+                }
+                3 => {
+                    if b == b'\\' {
+                        if let Some(p) = parse_cwd_osc(&self.buf) {
+                            latest = Some(p);
+                        }
+                        self.buf.clear();
+                        self.state = 0;
+                    } else {
+                        self.buf.clear();
+                        self.state = 0;
+                    }
+                }
+                _ => self.state = 0,
+            }
+        }
+        latest
+    }
+}
+
+fn parse_cwd_osc(raw: &[u8]) -> Option<PathBuf> {
+    let s = std::str::from_utf8(raw).ok()?;
+    if let Some(rest) = s.strip_prefix("9;9;") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("7;file://") {
+        let path_part = rest.find('/').map(|idx| &rest[idx..])?;
+        let decoded = percent_decode(path_part);
+        // Windows file URI looks like `/C:/Users/...`
+        let win_path = decoded.strip_prefix('/').unwrap_or(&decoded);
+        if win_path.len() >= 2 && win_path.as_bytes()[1] == b':' {
+            return Some(PathBuf::from(win_path.replace('/', "\\")));
+        }
+        return Some(PathBuf::from(decoded));
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl TerminalSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        session_id: SessionId,
+        cols: usize,
+        rows: usize,
+        scrollback: usize,
+        default_title: String,
+        cwd: PathBuf,
+        pty_write: PtyWriteFn,
+        wakeup: WakeupFn,
+        clipboard_store: ClipboardStoreFn,
+    ) -> Self {
+        let cols = cols.max(2);
+        let rows = rows.max(2);
+        let shared = Arc::new(Mutex::new(TermSharedState {
+            title: default_title.clone(),
+            default_title,
+            cwd,
+        }));
+        let proxy = TermEventProxy {
+            pty_write,
+            wakeup,
+            clipboard_store,
+            shared: Arc::clone(&shared),
+        };
+        let config = TermConfig {
+            scrolling_history: scrollback,
+            ..TermConfig::default()
+        };
+        let term = Term::new(config, &TermSize { cols, rows }, proxy);
+
+        Self {
+            session_id,
+            term: Mutex::new(term),
+            processor: Mutex::new(Processor::new()),
+            shared,
+            cols: Mutex::new(cols),
+            rows: Mutex::new(rows),
+            osc_tail: Mutex::new(OscCwdScanner::default()),
+        }
+    }
+
+    pub fn advance(&self, bytes: &[u8]) {
+        if let Some(new_cwd) = self.osc_tail.lock().feed(bytes) {
+            self.shared.lock().cwd = new_cwd;
+        }
+        let mut proc_guard = self.processor.lock();
+        let mut term_guard = self.term.lock();
+        proc_guard.advance(&mut *term_guard, bytes);
+    }
+
+    /// Injects dim preview lines when restoring a workspace snapshot before live shell output.
+    pub fn inject_preview_lines(&self, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut buf = String::from("\x1b[2m");
+        for line in lines {
+            buf.push_str(line);
+            buf.push_str("\r\n");
+        }
+        buf.push_str("\x1b[2m--- snapshot restored ---\x1b[0m\r\n");
+        self.advance(buf.as_bytes());
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize) {
+        let cols = cols.max(2);
+        let rows = rows.max(2);
+        *self.cols.lock() = cols;
+        *self.rows.lock() = rows;
+        self.term.lock().resize(TermSize { cols, rows });
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (*self.cols.lock(), *self.rows.lock())
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    pub fn title(&self) -> String {
+        self.shared.lock().title.clone()
+    }
+
+    pub fn cwd(&self) -> PathBuf {
+        self.shared.lock().cwd.clone()
+    }
+
+    pub fn set_cwd(&self, cwd: PathBuf) {
+        self.shared.lock().cwd = cwd;
+    }
+
+    pub fn scroll_display(&self, delta: i32) {
+        self.term.lock().scroll_display(Scroll::Delta(delta));
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+    }
+
+    pub fn start_selection(&self, col: usize, row: usize, kind: SelectionType) {
+        let mut term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        let point = Point::new(Line(row as i32 - offset), Column(col));
+        term.selection = Some(Selection::new(kind, point, Side::Left));
+    }
+
+    pub fn update_selection(&self, col: usize, row: usize) {
+        let mut term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        let point = Point::new(Line(row as i32 - offset), Column(col));
+        if let Some(sel) = term.selection.as_mut() {
+            sel.update(point, Side::Right);
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.term.lock().selection.is_some()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let term = self.term.lock();
+        term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    pub fn scrollback_lines(&self, max_lines: usize) -> Vec<String> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let screen_lines = grid.screen_lines() as i32;
+        let history_lines = grid.history_size() as i32;
+        let start_line = (-history_lines).max(screen_lines - max_lines as i32);
+        let cols = grid.columns();
+        let mut out = Vec::new();
+        for l in start_line..screen_lines {
+            let mut s = String::new();
+            for c in 0..cols {
+                let ch = grid[Line(l)][Column(c)].c;
+                if ch != '\0' {
+                    s.push(ch);
+                }
+            }
+            out.push(s.trim_end().to_string());
+        }
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
+    pub fn snapshot(&self, theme: &ThemeConfig) -> RenderSnapshot {
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let colors = content.colors;
+        let display_offset = content.display_offset;
+        let selection = content.selection;
+
+        let default_fg = theme.foreground_rgb();
+        let default_bg = theme.background_rgb();
+        let sel_bg = theme.selection_bg_rgb();
+
+        let mut cells = vec![
+            RenderCell {
+                ch: ' ',
+                fg: default_fg,
+                bg: default_bg,
+                flags: CellFlags::default(),
+            };
+            cols * rows
+        ];
+
+        for indexed in content.display_iter {
+            let row_idx = (indexed.point.line.0 + display_offset as i32) as isize;
+            let col_idx = indexed.point.column.0;
+            if row_idx < 0 || row_idx >= rows as isize || col_idx >= cols {
+                continue;
+            }
+            let idx = (row_idx as usize) * cols + col_idx;
+            let cell = indexed.cell;
+            let flags = cell.flags;
+
+            let mut fg = resolve_color(cell.fg, colors, theme, true);
+            let mut bg = resolve_color(cell.bg, colors, theme, false);
+
+            if flags.contains(Flags::DIM) {
+                fg = [
+                    (fg[0] as u16 * 65 / 100) as u8,
+                    (fg[1] as u16 * 65 / 100) as u8,
+                    (fg[2] as u16 * 65 / 100) as u8,
+                ];
+            }
+            if flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+
+            let selected = selection
+                .as_ref()
+                .is_some_and(|sel| sel.contains(indexed.point));
+            if selected {
+                bg = sel_bg;
+            }
+
+            cells[idx] = RenderCell {
+                ch: if cell.c == '\0' { ' ' } else { cell.c },
+                fg,
+                bg,
+                flags: CellFlags {
+                    bold: flags.contains(Flags::BOLD),
+                    italic: flags.contains(Flags::ITALIC),
+                    underline: flags.contains(Flags::UNDERLINE)
+                        || flags.contains(Flags::DOUBLE_UNDERLINE)
+                        || flags.contains(Flags::UNDERCURL),
+                    strikeout: flags.contains(Flags::STRIKEOUT),
+                    dim: flags.contains(Flags::DIM),
+                    inverse: flags.contains(Flags::INVERSE),
+                    wide: flags.contains(Flags::WIDE_CHAR),
+                    wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                    selected,
+                },
+            };
+        }
+
+        let cursor_point = content.cursor.point;
+        let cursor_line = cursor_point.line.0 + display_offset as i32;
+        let visible = cursor_line >= 0
+            && cursor_line < rows as i32
+            && !matches!(content.cursor.shape, CursorShape::Hidden);
+
+        let shape = match content.cursor.shape {
+            CursorShape::Block | CursorShape::Hidden => CursorShapeSnapshot::Block,
+            CursorShape::Underline => CursorShapeSnapshot::Underline,
+            CursorShape::Beam => CursorShapeSnapshot::Beam,
+            CursorShape::HollowBlock => CursorShapeSnapshot::HollowBlock,
+        };
+
+        let shared = self.shared.lock();
+        RenderSnapshot {
+            cols,
+            rows,
+            cells,
+            cursor: CursorSnapshot {
+                col: cursor_point.column.0.min(cols.saturating_sub(1)),
+                line: cursor_line.max(0) as usize,
+                shape,
+                visible,
+            },
+            display_offset,
+            title: shared.title.clone(),
+            cwd: shared.cwd.clone(),
+        }
+    }
+}
+
+fn resolve_color(color: Color, colors: &Colors, theme: &ThemeConfig, is_fg: bool) -> [u8; 3] {
+    match color {
+        Color::Spec(Rgb { r, g, b }) => [r, g, b],
+        Color::Indexed(idx) => {
+            if let Some(Rgb { r, g, b }) = colors[idx as usize] {
+                return [r, g, b];
+            }
+            if (idx as usize) < 16 {
+                return theme.ansi_rgb(idx as usize);
+            }
+            xterm_256_color(idx)
+        }
+        Color::Named(named) => {
+            if let Some(Rgb { r, g, b }) = colors[named] {
+                return [r, g, b];
+            }
+            match named {
+                NamedColor::Foreground => theme.foreground_rgb(),
+                NamedColor::Background => theme.background_rgb(),
+                NamedColor::Cursor => theme.cursor_rgb(),
+                NamedColor::Black => theme.ansi_rgb(0),
+                NamedColor::Red => theme.ansi_rgb(1),
+                NamedColor::Green => theme.ansi_rgb(2),
+                NamedColor::Yellow => theme.ansi_rgb(3),
+                NamedColor::Blue => theme.ansi_rgb(4),
+                NamedColor::Magenta => theme.ansi_rgb(5),
+                NamedColor::Cyan => theme.ansi_rgb(6),
+                NamedColor::White => theme.ansi_rgb(7),
+                NamedColor::BrightBlack => theme.ansi_rgb(8),
+                NamedColor::BrightRed => theme.ansi_rgb(9),
+                NamedColor::BrightGreen => theme.ansi_rgb(10),
+                NamedColor::BrightYellow => theme.ansi_rgb(11),
+                NamedColor::BrightBlue => theme.ansi_rgb(12),
+                NamedColor::BrightMagenta => theme.ansi_rgb(13),
+                NamedColor::BrightCyan => theme.ansi_rgb(14),
+                NamedColor::BrightWhite => theme.ansi_rgb(15),
+                NamedColor::DimForeground => {
+                    let c = theme.foreground_rgb();
+                    [(c[0] * 2 / 3), (c[1] * 2 / 3), (c[2] * 2 / 3)]
+                }
+                _ => {
+                    if is_fg {
+                        theme.foreground_rgb()
+                    } else {
+                        theme.background_rgb()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn xterm_256_color(idx: u8) -> [u8; 3] {
+    if (16..=231).contains(&idx) {
+        let i = idx - 16;
+        let r = i / 36;
+        let g = (i % 36) / 6;
+        let b = i % 6;
+        let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+        [level(r), level(g), level(b)]
+    } else if idx >= 232 {
+        let shade = 8 + (idx - 232) * 10;
+        [shade, shade, shade]
+    } else {
+        [200, 200, 200]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc_cwd_scanner_parses_9_9_and_7() {
+        let mut scanner = OscCwdScanner::default();
+        assert_eq!(
+            scanner.feed(b"\x1b]9;9;D:\\zh_project\\aeterm\x07"),
+            Some(PathBuf::from(r"D:\zh_project\aeterm"))
+        );
+        assert_eq!(
+            scanner.feed(b"\x1b]7;file://DESKTOP/C:/Users/demo%20user\x1b\\"),
+            Some(PathBuf::from(r"C:\Users\demo user"))
+        );
+    }
+}

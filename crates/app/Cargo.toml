@@ -1,0 +1,28 @@
+[package]
+name = "aeterm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aeterm"
+path = "src/main.rs"
+
+[dependencies]
+aeterm-agent-watch.workspace = true
+aeterm-core.workspace = true
+aeterm-render.workspace = true
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+arboard.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+parking_lot.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+windows-sys.workspace = true
+winit.workspace = true
