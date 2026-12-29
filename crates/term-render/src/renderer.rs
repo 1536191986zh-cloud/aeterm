@@ -1,6 +1,8 @@
 use crate::atlas::{CellMetrics, GlyphAtlas, ATLAS_SIZE};
 use crate::box_drawing::box_drawing_primitives;
-use aeterm_core::{CursorShapeSnapshot, FontConfig, Rect, RenderSnapshot, ThemeConfig};
+use aeterm_core::{
+    CursorShapeSnapshot, FontConfig, Rect, RenderSnapshot, SearchMatch, ThemeConfig,
+};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -29,6 +31,11 @@ pub struct PaneRenderInput<'a> {
     pub padding_x: f32,
     pub padding_y: f32,
     pub preedit: Option<(&'a str, Option<(usize, usize)>)>,
+    pub cursor_style_override: Option<CursorShapeSnapshot>,
+    pub cursor_blink_visible: bool,
+    pub search_matches: &'a [SearchMatch],
+    pub active_search_match: Option<usize>,
+    pub scrollbar_hover: bool,
 }
 
 struct PaneBatch {
@@ -239,6 +246,14 @@ impl TerminalRenderer {
         self.atlas.metrics()
     }
 
+    pub fn resolved_primary_font(&self) -> Option<&str> {
+        self.atlas.resolved_primary_font()
+    }
+
+    pub fn available_mono_fonts(&self) -> Vec<String> {
+        self.atlas.available_mono_fonts()
+    }
+
     pub fn update_font(&mut self, font_config: FontConfig, scale_factor: f32) -> bool {
         self.atlas.update_font(font_config, scale_factor)
     }
@@ -297,6 +312,7 @@ impl TerminalRenderer {
             // Cell backgrounds first
             let cols = pane.snapshot.cols;
             let rows = pane.snapshot.rows;
+            let sel_alpha = if theme.is_light() { 0.85 } else { 0.92 };
             for r in 0..rows {
                 let py = origin_y + r as f32 * metrics.height;
                 if py > pane.rect.y + pane.rect.height {
@@ -316,10 +332,29 @@ impl TerminalRenderer {
                             py,
                             cw,
                             metrics.height,
-                            rgba(cell.bg, if cell.flags.selected { 0.92 } else { 0.95 }),
+                            rgba(cell.bg, if cell.flags.selected { sel_alpha } else { 0.95 }),
                         ));
                     }
                 }
+            }
+
+            // Search match highlights
+            let display_offset = pane.snapshot.display_offset as i32;
+            for (idx, m) in pane.search_matches.iter().enumerate() {
+                let vis_row = m.line + display_offset;
+                if vis_row < 0 || vis_row >= rows as i32 {
+                    continue;
+                }
+                let py = origin_y + vis_row as f32 * metrics.height;
+                let px = origin_x + m.start_col as f32 * metrics.width;
+                let w = (m.end_col.saturating_sub(m.start_col) as f32) * metrics.width;
+                let is_active = pane.active_search_match == Some(idx);
+                let col = if is_active {
+                    [0.98, 0.62, 0.16, 0.68]
+                } else {
+                    [0.96, 0.80, 0.25, 0.30]
+                };
+                self.scratch.push(solid(px, py, w.max(metrics.width), metrics.height, col));
             }
 
             // Glyphs, geometric box-drawing, underlines & strikeouts
@@ -395,12 +430,18 @@ impl TerminalRenderer {
             if cur.visible {
                 let cx = origin_x + cur.col as f32 * metrics.width;
                 let cy = origin_y + cur.line as f32 * metrics.height;
-                let cur_color = rgba(cursor_col_rgb, if pane.focused { 0.72 } else { 0.35 });
-                if pane.focused {
-                    match cur.shape {
+                let effective_shape = pane.cursor_style_override.unwrap_or(cur.shape);
+                let cur_color = rgba(cursor_col_rgb, if pane.focused { 0.88 } else { 0.35 });
+                if pane.focused && pane.cursor_blink_visible {
+                    match effective_shape {
                         CursorShapeSnapshot::Block => {
-                            self.scratch
-                                .push(solid(cx, cy, metrics.width, metrics.height, cur_color));
+                            self.scratch.push(solid(
+                                cx,
+                                cy,
+                                metrics.width,
+                                metrics.height,
+                                rgba(cursor_col_rgb, 0.62),
+                            ));
                         }
                         CursorShapeSnapshot::Beam => {
                             self.scratch
@@ -419,7 +460,7 @@ impl TerminalRenderer {
                             self.push_rect_outline(cx, cy, metrics.width, metrics.height, 1.0, cur_color);
                         }
                     }
-                } else {
+                } else if !pane.focused {
                     self.push_rect_outline(cx, cy, metrics.width, metrics.height, 1.0, cur_color);
                 }
 
@@ -464,10 +505,42 @@ impl TerminalRenderer {
                 }
             }
 
-            // Subtle border indicating focused pane when multiple panes exist.
+            // Sleek Windows 11 overlay scrollbar when scrollback history exists.
+            if pane.snapshot.history_size > 0 {
+                let total = (pane.snapshot.history_size + pane.snapshot.rows) as f32;
+                let track_h = (pane.rect.height - 8.0).max(16.0);
+                let thumb_h = ((pane.snapshot.rows as f32 / total) * track_h)
+                    .clamp(24.0, track_h);
+                let ratio = pane.snapshot.display_offset as f32
+                    / pane.snapshot.history_size.max(1) as f32;
+                let thumb_y = pane.rect.y + 4.0 + (1.0 - ratio) * (track_h - thumb_h);
+                let bar_w = if pane.scrollbar_hover || pane.snapshot.display_offset > 0 {
+                    6.0
+                } else {
+                    4.0
+                };
+                let bar_x = pane.rect.x + pane.rect.width - bar_w - 3.0;
+                let bar_alpha = if pane.scrollbar_hover {
+                    0.55
+                } else if pane.snapshot.display_offset > 0 {
+                    0.38
+                } else {
+                    0.20
+                };
+                let bar_col = if theme.is_light() {
+                    [0.0, 0.0, 0.0, bar_alpha]
+                } else {
+                    [1.0, 1.0, 1.0, bar_alpha]
+                };
+                self.scratch.push(solid(bar_x, thumb_y, bar_w, thumb_h, bar_col));
+            }
+
+            // Subtle hairline border + top accent bar indicating focused pane when split.
             if panes.len() > 1 {
                 let border_color = if pane.focused {
                     rgba(cursor_col_rgb, 0.55)
+                } else if theme.is_light() {
+                    [0.0, 0.0, 0.0, 0.12]
                 } else {
                     [1.0, 1.0, 1.0, 0.08]
                 };
@@ -479,6 +552,15 @@ impl TerminalRenderer {
                     1.0,
                     border_color,
                 );
+                if pane.focused {
+                    self.scratch.push(solid(
+                        pane.rect.x,
+                        pane.rect.y,
+                        pane.rect.width,
+                        2.0,
+                        rgba(cursor_col_rgb, 0.85),
+                    ));
+                }
             }
 
             let end = self.scratch.len() as u32;

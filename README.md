@@ -53,13 +53,18 @@ cargo run -p aeterm --target x86_64-pc-windows-gnullvm -- --smoke-test
 | --- | --- |
 | `Ctrl+Shift+T` | 新建标签页 |
 | `Ctrl+Shift+W` | 关闭当前窗格 |
+| `Ctrl+1..9` / `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换标签页 |
 | `Alt+Shift+D` / `Ctrl+Shift+D` | 水平分屏（左右） |
 | `Alt+Shift+-` / `Ctrl+Shift+E` | 垂直分屏（上下） |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换标签页 |
 | `Alt+方向键` | 按方向切换分屏焦点 |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | 复制 / 粘贴 |
+| `Ctrl+C` / `Ctrl+Shift+C` | 智能复制（有选区复制，否则发 SIGINT） |
+| `Ctrl+V` / `Ctrl+Shift+V` | 粘贴 |
+| `Shift+Enter` | 发送 CSI u 换行（`\x1b[13;2u`，适配 CLI Agent） |
+| `Ctrl+Shift+F` | 终端内查找（支持区分大小写与上下跳转） |
+| `Ctrl+Shift+P` / `F2` | 打开命令面板 |
+| `Ctrl+,` | 打开外观与主题设置抽屉 |
 | `Ctrl+B` | 折叠/展开工作区侧边栏 |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 放大 / 缩小 / 重置字号 |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+滚轮` | 放大 / 缩小 / 重置字号 |
 
 ## License
 

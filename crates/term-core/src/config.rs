@@ -59,6 +59,15 @@ impl Default for GeneralConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyleConfig {
+    #[default]
+    Beam,
+    Block,
+    Underline,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FontConfig {
@@ -80,8 +89,8 @@ impl Default for FontConfig {
                 "Microsoft YaHei".into(),
                 "Segoe UI Emoji".into(),
             ],
-            size: 14.0,
-            line_height: 1.25,
+            size: 15.0,
+            line_height: 1.18,
         }
     }
 }
@@ -94,6 +103,8 @@ pub struct AppearanceConfig {
     pub padding_x: f32,
     pub padding_y: f32,
     pub divider_px: f32,
+    pub cursor_style: CursorStyleConfig,
+    pub cursor_blink: bool,
     pub theme: ThemeConfig,
 }
 
@@ -101,16 +112,18 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             backdrop: BackdropMode::MicaAlt,
-            background_opacity: 0.78,
-            padding_x: 10.0,
-            padding_y: 8.0,
-            divider_px: 4.0,
-            theme: ThemeConfig::default(),
+            background_opacity: 0.96,
+            padding_x: 16.0,
+            padding_y: 12.0,
+            divider_px: 1.0,
+            cursor_style: CursorStyleConfig::Beam,
+            cursor_blink: true,
+            theme: ThemeConfig::windows_charcoal(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub name: String,
@@ -123,56 +136,169 @@ pub struct ThemeConfig {
 
 impl Default for ThemeConfig {
     fn default() -> Self {
-        Self {
-            name: "aeterm-dark".into(),
-            background: "#12151C".into(),
-            foreground: "#E6EAF2".into(),
-            cursor: "#7AA2F7".into(),
-            selection_bg: "#2D3C5C".into(),
-            ansi: [
-                "#1E222B".into(), // black
-                "#F7768E".into(), // red
-                "#9ECE6A".into(), // green
-                "#E0AF68".into(), // yellow
-                "#7AA2F7".into(), // blue
-                "#BB9AF7".into(), // magenta
-                "#7DCFFF".into(), // cyan
-                "#C0CAF5".into(), // white
-                "#565F89".into(), // bright black
-                "#FF899D".into(), // bright red
-                "#B9F27C".into(), // bright green
-                "#F0C674".into(), // bright yellow
-                "#89B4FA".into(), // bright blue
-                "#CBA6F7".into(), // bright magenta
-                "#94E2D5".into(), // bright cyan
-                "#F5F7FF".into(), // bright white
-            ],
-        }
+        Self::windows_charcoal()
     }
 }
 
 impl ThemeConfig {
+    /// Refined dark charcoal theme matching Windows Terminal daily driver aesthetics.
+    pub fn windows_charcoal() -> Self {
+        Self {
+            name: "Windows Charcoal".into(),
+            background: "#181818".into(),
+            foreground: "#E5E5E5".into(),
+            cursor: "#E5E5E5".into(),
+            selection_bg: "#373737".into(),
+            ansi: [
+                "#242424".into(), // black
+                "#D77777".into(), // red
+                "#8FBC8F".into(), // green
+                "#D6BD7A".into(), // yellow
+                "#8AADD4".into(), // blue
+                "#B6A0CC".into(), // magenta
+                "#85B8B5".into(), // cyan
+                "#D4D4D4".into(), // white
+                "#808080".into(), // bright black
+                "#EFA0A0".into(), // bright red
+                "#A9D5A0".into(), // bright green
+                "#E8D39A".into(), // bright yellow
+                "#A9C7EB".into(), // bright blue
+                "#CDB8E2".into(), // bright magenta
+                "#A4D3CF".into(), // bright cyan
+                "#FFFFFF".into(), // bright white
+            ],
+        }
+    }
+
+    /// Official Windows Terminal default color scheme: Campbell.
+    pub fn campbell() -> Self {
+        Self {
+            name: "Campbell".into(),
+            background: "#0C0C0C".into(),
+            foreground: "#CCCCCC".into(),
+            cursor: "#FFFFFF".into(),
+            selection_bg: "#264F78".into(),
+            ansi: [
+                "#0C0C0C".into(), // black
+                "#C50F1F".into(), // red
+                "#13A10E".into(), // green
+                "#C19C00".into(), // yellow
+                "#0037DA".into(), // blue
+                "#881798".into(), // magenta
+                "#3A96DD".into(), // cyan
+                "#CCCCCC".into(), // white
+                "#767676".into(), // bright black
+                "#E74856".into(), // bright red
+                "#16C60C".into(), // bright green
+                "#F9F1A5".into(), // bright yellow
+                "#3B78FF".into(), // bright blue
+                "#B4009E".into(), // bright magenta
+                "#61D6D6".into(), // bright cyan
+                "#F2F2F2".into(), // bright white
+            ],
+        }
+    }
+
+    /// Windows Terminal built-in One Half Dark scheme.
+    pub fn one_half_dark() -> Self {
+        Self {
+            name: "One Half Dark".into(),
+            background: "#282C34".into(),
+            foreground: "#DCDFE4".into(),
+            cursor: "#61AFEF".into(),
+            selection_bg: "#3E4451".into(),
+            ansi: [
+                "#282C34".into(), // black
+                "#E06C75".into(), // red
+                "#98C379".into(), // green
+                "#E5C07B".into(), // yellow
+                "#61AFEF".into(), // blue
+                "#C678DD".into(), // magenta
+                "#56B6C2".into(), // cyan
+                "#DCDFE4".into(), // white
+                "#5A6374".into(), // bright black
+                "#E06C75".into(), // bright red
+                "#98C379".into(), // bright green
+                "#E5C07B".into(), // bright yellow
+                "#61AFEF".into(), // bright blue
+                "#C678DD".into(), // bright magenta
+                "#56B6C2".into(), // bright cyan
+                "#FFFFFF".into(), // bright white
+            ],
+        }
+    }
+
+    /// Windows 11 Fluent Light theme with high-contrast ANSI palette.
+    pub fn windows_light() -> Self {
+        Self {
+            name: "Windows Light".into(),
+            background: "#FAFAFA".into(),
+            foreground: "#1F1F1F".into(),
+            cursor: "#005FB8".into(),
+            selection_bg: "#CCE4F7".into(),
+            ansi: [
+                "#1F1F1F".into(), // black
+                "#C50F1F".into(), // red
+                "#107C10".into(), // green
+                "#9D5D00".into(), // yellow
+                "#005FB8".into(), // blue
+                "#881798".into(), // magenta
+                "#007C8C".into(), // cyan
+                "#767676".into(), // white
+                "#5C5C5C".into(), // bright black
+                "#E74856".into(), // bright red
+                "#13A10E".into(), // bright green
+                "#C19C00".into(), // bright yellow
+                "#0F6CBD".into(), // bright blue
+                "#B4009E".into(), // bright magenta
+                "#038387".into(), // bright cyan
+                "#4A4A4A".into(), // bright white
+            ],
+        }
+    }
+
+    pub fn builtin_themes() -> Vec<ThemeConfig> {
+        vec![
+            Self::windows_charcoal(),
+            Self::campbell(),
+            Self::one_half_dark(),
+            Self::windows_light(),
+        ]
+    }
+
+    pub fn by_name(name: &str) -> Option<ThemeConfig> {
+        Self::builtin_themes()
+            .into_iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_light(&self) -> bool {
+        let [r, g, b] = self.background_rgb();
+        let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+        lum > 0.5
+    }
+
     pub fn background_rgb(&self) -> [u8; 3] {
-        parse_hex_rgb(&self.background).unwrap_or([0x12, 0x15, 0x1C])
+        parse_hex_rgb(&self.background).unwrap_or([0x18, 0x18, 0x18])
     }
 
     pub fn foreground_rgb(&self) -> [u8; 3] {
-        parse_hex_rgb(&self.foreground).unwrap_or([0xE6, 0xEA, 0xF2])
+        parse_hex_rgb(&self.foreground).unwrap_or([0xE5, 0xE5, 0xE5])
     }
 
     pub fn cursor_rgb(&self) -> [u8; 3] {
-        parse_hex_rgb(&self.cursor).unwrap_or([0x7A, 0xA2, 0xF7])
+        parse_hex_rgb(&self.cursor).unwrap_or([0xE5, 0xE5, 0xE5])
     }
 
     pub fn selection_bg_rgb(&self) -> [u8; 3] {
-        parse_hex_rgb(&self.selection_bg).unwrap_or([0x2D, 0x3C, 0x5C])
+        parse_hex_rgb(&self.selection_bg).unwrap_or([0x37, 0x37, 0x37])
     }
 
     pub fn ansi_rgb(&self, index: usize) -> [u8; 3] {
         self.ansi
             .get(index)
             .and_then(|s| parse_hex_rgb(s))
-            .unwrap_or([0xC0, 0xCA, 0xF5])
+            .unwrap_or([0xD4, 0xD4, 0xD4])
     }
 }
 
@@ -254,8 +380,9 @@ pub fn resolve_config_dir() -> (PathBuf, PathBuf) {
         }
     }
 
-    let dir = ProjectDirs::from("io", "aeterm", "aeterm")
-        .map(|d| d.config_dir().to_path_buf())
+    let dir = std::env::var_os("APPDATA")
+        .map(|base| PathBuf::from(base).join("aeterm"))
+        .or_else(|| ProjectDirs::from("io", "aeterm", "aeterm").map(|d| d.config_dir().to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     let file = dir.join("config.toml");
     (dir, file)
@@ -354,6 +481,22 @@ mod tests {
         let parsed: AppConfig = toml::from_str(&text).expect("deserialize");
         assert_eq!(parsed.font.size, cfg.font.size);
         assert_eq!(parsed.appearance.backdrop, BackdropMode::MicaAlt);
+        assert_eq!(parsed.appearance.cursor_style, CursorStyleConfig::Beam);
+        assert!(parsed.appearance.cursor_blink);
         assert_eq!(parse_hex_rgb("#7AA2F7"), Some([0x7A, 0xA2, 0xF7]));
+    }
+
+    #[test]
+    fn builtin_themes_and_luminance() {
+        let themes = ThemeConfig::builtin_themes();
+        assert_eq!(themes.len(), 4);
+        assert!(!ThemeConfig::windows_charcoal().is_light());
+        assert!(!ThemeConfig::campbell().is_light());
+        assert!(!ThemeConfig::one_half_dark().is_light());
+        assert!(ThemeConfig::windows_light().is_light());
+        assert_eq!(
+            ThemeConfig::by_name("campbell").map(|t| t.name),
+            Some("Campbell".into())
+        );
     }
 }

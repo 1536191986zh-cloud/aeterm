@@ -49,6 +49,14 @@ pub struct CursorSnapshot {
     pub visible: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Grid line index (negative = scrollback, `0..rows` = bottom screen).
+    pub line: i32,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderSnapshot {
     pub cols: usize,
@@ -56,6 +64,7 @@ pub struct RenderSnapshot {
     pub cells: Vec<RenderCell>,
     pub cursor: CursorSnapshot,
     pub display_offset: usize,
+    pub history_size: usize,
     pub title: String,
     pub cwd: PathBuf,
 }
@@ -342,6 +351,90 @@ impl TerminalSession {
         self.term.lock().scroll_display(Scroll::Bottom);
     }
 
+    pub fn scroll_to_offset(&self, target_offset: usize) {
+        let mut term = self.term.lock();
+        let max_offset = term.grid().history_size();
+        let clamped = target_offset.min(max_offset);
+        let current = term.grid().display_offset();
+        let delta = clamped as i32 - current as i32;
+        if delta != 0 {
+            term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
+    pub fn scroll_to_line(&self, target_line: i32) {
+        let mut term = self.term.lock();
+        let rows = term.screen_lines() as i32;
+        let max_offset = term.grid().history_size() as i32;
+        // Desired offset puts `target_line` near the middle of the viewport.
+        let desired = (rows / 2 - target_line).clamp(0, max_offset);
+        let current = term.grid().display_offset() as i32;
+        let delta = desired - current;
+        if delta != 0 {
+            term.scroll_display(Scroll::Delta(delta));
+        }
+    }
+
+    pub fn clear_screen(&self) {
+        self.advance(b"\x1b[3J\x1b[2J\x1b[H");
+    }
+
+    /// Searches scrollback and active screen for `query`, returning column ranges per grid line.
+    pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        let needle_chars: Vec<char> = needle.chars().collect();
+        if needle_chars.is_empty() {
+            return Vec::new();
+        }
+
+        let term = self.term.lock();
+        let grid = term.grid();
+        let screen_lines = grid.screen_lines() as i32;
+        let history_lines = grid.history_size() as i32;
+        let cols = grid.columns();
+        let mut matches = Vec::new();
+
+        for l in (-history_lines)..screen_lines {
+            let mut chars = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let ch = grid[Line(l)][Column(c)].c;
+                let normalized = if ch == '\0' { ' ' } else { ch };
+                if case_sensitive {
+                    chars.push(normalized);
+                } else {
+                    for lc in normalized.to_lowercase() {
+                        chars.push(lc);
+                    }
+                }
+            }
+            // Note: map match back cleanly on single-char lowercase (standard CLI/code search).
+            if needle_chars.len() > chars.len() {
+                continue;
+            }
+            let mut col = 0usize;
+            while col + needle_chars.len() <= cols && col + needle_chars.len() <= chars.len() {
+                if chars[col..col + needle_chars.len()] == needle_chars[..] {
+                    matches.push(SearchMatch {
+                        line: l,
+                        start_col: col,
+                        end_col: col + needle_chars.len(),
+                    });
+                    col += needle_chars.len();
+                } else {
+                    col += 1;
+                }
+            }
+        }
+        matches
+    }
+
     pub fn start_selection(&self, col: usize, row: usize, kind: SelectionType) {
         let mut term = self.term.lock();
         let offset = term.grid().display_offset() as i32;
@@ -397,6 +490,7 @@ impl TerminalSession {
 
     pub fn snapshot(&self, theme: &ThemeConfig) -> RenderSnapshot {
         let term = self.term.lock();
+        let history_size = term.grid().history_size();
         let content = term.renderable_content();
         let cols = term.columns();
         let rows = term.screen_lines();
@@ -494,6 +588,7 @@ impl TerminalSession {
                 visible,
             },
             display_offset,
+            history_size,
             title: shared.title.clone(),
             cwd: shared.cwd.clone(),
         }
@@ -583,5 +678,27 @@ mod tests {
             scanner.feed(b"\x1b]7;file://DESKTOP/C:/Users/demo%20user\x1b\\"),
             Some(PathBuf::from(r"C:\Users\demo user"))
         );
+    }
+
+    #[test]
+    fn search_finds_case_sensitive_and_insensitive_matches() {
+        let session = TerminalSession::new(
+            SessionId::new(),
+            40,
+            6,
+            100,
+            "test".into(),
+            PathBuf::from("."),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+            Arc::new(|_| {}),
+        );
+        session.advance(b"Hello World\r\nhello rust\r\n");
+        let insensitive = session.search("hello", false);
+        assert_eq!(insensitive.len(), 2);
+        let sensitive = session.search("Hello", true);
+        assert_eq!(sensitive.len(), 1);
+        assert_eq!(sensitive[0].start_col, 0);
+        assert_eq!(sensitive[0].end_col, 5);
     }
 }

@@ -35,6 +35,10 @@ pub fn encode_key(key: KeyInput, mods: Modifiers, mode: TermMode) -> Option<Vec<
 
     match key {
         KeyInput::Enter => {
+            if mods.shift && !mods.ctrl && !mods.alt {
+                // CSI u Shift+Enter for AI CLI agents (codex/opencode/claude/agy)
+                return Some(b"\x1b[13;2u".to_vec());
+            }
             let mut out = Vec::with_capacity(2);
             if mods.alt {
                 out.push(0x1b);
@@ -224,6 +228,21 @@ mod tests {
         assert_eq!(
             encode_paste("echo hi\n", TermMode::BRACKETED_PASTE),
             b"\x1b[200~echo hi\r\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn shift_enter_emits_csi_u_newline() {
+        assert_eq!(
+            encode_key(
+                KeyInput::Enter,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                TermMode::empty()
+            ),
+            Some(b"\x1b[13;2u".to_vec())
         );
     }
 }

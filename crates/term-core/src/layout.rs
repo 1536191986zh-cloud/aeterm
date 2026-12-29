@@ -309,6 +309,7 @@ fn score_distance(from: Rect, to: Rect, dir: NavDirection) -> f32 {
 pub struct Tab {
     pub id: TabId,
     pub title: String,
+    pub custom_title: Option<String>,
     pub root: SplitNode,
     pub active_pane: PaneId,
 }
@@ -318,9 +319,14 @@ impl Tab {
         Self {
             id: TabId::new(),
             title: title.into(),
+            custom_title: None,
             root: SplitNode::Leaf(initial_pane),
             active_pane: initial_pane,
         }
+    }
+
+    pub fn display_title(&self) -> &str {
+        self.custom_title.as_deref().unwrap_or(&self.title)
     }
 
     pub fn pane_ids(&self) -> Vec<PaneId> {

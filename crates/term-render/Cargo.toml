@@ -10,3 +10,4 @@ bytemuck.workspace = true
 cosmic-text.workspace = true
 tracing.workspace = true
 wgpu.workspace = true
+windows-sys.workspace = true

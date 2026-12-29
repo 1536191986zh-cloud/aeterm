@@ -3,7 +3,8 @@ use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
 };
 use std::collections::{HashMap, HashSet};
-use tracing::{info, warn};
+use std::path::PathBuf;
+use tracing::{debug, info, warn};
 
 pub const ATLAS_SIZE: u32 = 2048;
 
@@ -57,6 +58,7 @@ pub struct GlyphAtlas {
 impl GlyphAtlas {
     pub fn new(font_config: FontConfig, scale_factor: f32) -> Self {
         let mut font_system = FontSystem::new();
+        load_windows_extra_fonts(&mut font_system);
         let swash_cache = SwashCache::new();
         let scale_factor = scale_factor.max(0.5);
         let resolved = resolve_fonts(&mut font_system, &font_config);
@@ -80,6 +82,26 @@ impl GlyphAtlas {
 
     pub fn metrics(&self) -> CellMetrics {
         self.metrics
+    }
+
+    pub fn resolved_primary_font(&self) -> Option<&str> {
+        self.resolved.primary_mono.as_deref()
+    }
+
+    /// Returns sorted, deduplicated monospace font family names available in `fontdb`.
+    pub fn available_mono_fonts(&self) -> Vec<String> {
+        let mut seen: HashMap<String, String> = HashMap::new();
+        for face in self.font_system.db().faces() {
+            for (name, _) in &face.families {
+                let lower = name.to_ascii_lowercase();
+                if face.monospaced || is_known_mono_name(&lower) {
+                    seen.entry(lower).or_insert_with(|| name.clone());
+                }
+            }
+        }
+        let mut names: Vec<String> = seen.into_values().collect();
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        names
     }
 
     pub fn update_font(&mut self, font_config: FontConfig, scale_factor: f32) -> bool {
@@ -327,6 +349,143 @@ fn is_known_mono_name(name_lower: &str) -> bool {
         || name_lower.contains("nerd font")
 }
 
+/// Discovers `Cascadia Mono` / `Cascadia Code` inside Windows Terminal's AppX package
+/// (via HKCU AppModel registry) and user-installed fonts under `%LOCALAPPDATA%\Microsoft\Windows\Fonts`.
+fn load_windows_extra_fonts(font_system: &mut FontSystem) {
+    let db = font_system.db_mut();
+
+    for root in find_windows_terminal_package_roots() {
+        for file in [
+            "CascadiaMono.ttf",
+            "CascadiaMonoItalic.ttf",
+            "CascadiaCode.ttf",
+            "CascadiaCodeItalic.ttf",
+        ] {
+            let path = root.join(file);
+            if path.is_file() {
+                if let Err(err) = db.load_font_file(&path) {
+                    debug!(path = %path.display(), %err, "Failed to load WT font");
+                } else {
+                    info!(path = %path.display(), "Loaded Windows Terminal font");
+                }
+            }
+        }
+    }
+
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        let user_fonts = PathBuf::from(local_appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts");
+        if let Ok(entries) = std::fs::read_dir(user_fonts) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc") {
+                        let _ = db.load_font_file(&path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_windows_terminal_package_roots() -> Vec<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey_path: Vec<u16> = OsStr::new(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    )
+    .encode_wide()
+    .chain(std::iter::once(0))
+    .collect();
+
+    let mut parent: HKEY = std::ptr::null_mut();
+    let res = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_path.as_ptr(), 0, KEY_READ, &mut parent) };
+    if res != ERROR_SUCCESS {
+        return Vec::new();
+    }
+
+    let mut roots = Vec::new();
+    let value_name: Vec<u16> = OsStr::new("PackageRootFolder")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut index = 0u32;
+    loop {
+        let mut name_buf = [0u16; 512];
+        let mut name_len = name_buf.len() as u32;
+        let er = unsafe {
+            RegEnumKeyExW(
+                parent,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        index += 1;
+        if er != ERROR_SUCCESS {
+            break;
+        }
+        let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if !key_name.starts_with("Microsoft.WindowsTerminal") {
+            continue;
+        }
+        let mut child_wide = name_buf[..name_len as usize].to_vec();
+        child_wide.push(0);
+        let mut child: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(parent, child_wide.as_ptr(), 0, KEY_READ, &mut child) }
+            != ERROR_SUCCESS
+        {
+            continue;
+        }
+        let mut reg_type = 0u32;
+        let mut data = [0u8; 2048];
+        let mut data_len = data.len() as u32;
+        let qr = unsafe {
+            RegQueryValueExW(
+                child,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                data.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        unsafe {
+            RegCloseKey(child);
+        }
+        if qr == ERROR_SUCCESS && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) {
+            let u16_len = (data_len as usize) / 2;
+            let mut u16s = Vec::with_capacity(u16_len);
+            for chunk in data[..u16_len * 2].chunks_exact(2) {
+                u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            let s = String::from_utf16_lossy(&u16s);
+            let trimmed = s.trim_end_matches('\0').trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    unsafe {
+        RegCloseKey(parent);
+    }
+    roots
+}
+
 fn resolve_fonts(font_system: &mut FontSystem, cfg: &FontConfig) -> ResolvedFonts {
     // Map lowercase family name -> canonical family name stored in fontdb.
     let mut families: HashMap<String, String> = HashMap::new();
@@ -483,10 +642,14 @@ mod tests {
         let mut atlas = GlyphAtlas::new(FontConfig::default(), 1.0);
         let m = atlas.metrics();
         assert!(
-            m.width <= 10.5,
-            "Expected true monospace cell width <= 10.5 at 14px, got {} (resolved {:?})",
+            m.width <= 11.0,
+            "Expected true monospace cell width <= 11.0 at 15px, got {} (resolved {:?})",
             m.width,
             atlas.resolved.primary_mono
+        );
+        assert!(
+            !atlas.available_mono_fonts().is_empty(),
+            "Expected at least one monospace font"
         );
         assert!(
             atlas.get_or_rasterize('A', false, false, false).is_some(),

@@ -52,7 +52,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return in.color;
     } else if (in.mode == 1u) {
         let alpha = textureSample(atlas_tex, atlas_sampler, in.uv).a;
-        return vec4<f32>(in.color.rgb, in.color.a * alpha);
+        // Subtle gamma stem-darkening gives crisp DirectWrite-like stroke weight.
+        let cov = pow(clamp(alpha, 0.0, 1.0), 0.78);
+        return vec4<f32>(in.color.rgb, in.color.a * cov);
     } else {
         let texel = textureSample(atlas_tex, atlas_sampler, in.uv);
         return vec4<f32>(texel.rgb, texel.a * in.color.a);
