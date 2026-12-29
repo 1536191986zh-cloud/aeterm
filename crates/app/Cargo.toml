@@ -19,6 +19,7 @@ egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
 parking_lot.workspace = true
+png.workspace = true
 pollster.workspace = true
 raw-window-handle.workspace = true
 tracing.workspace = true

@@ -1,12 +1,38 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod icons;
 mod ime;
 mod ui;
 mod win11;
 
-use app::{AetermApp, AppEvent};
+use app::{AetermApp, AppEvent, LaunchOptions};
+use std::path::PathBuf;
 use winit::event_loop::EventLoop;
+
+fn parse_args() -> LaunchOptions {
+    let mut opts = LaunchOptions::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--smoke-test" => opts.smoke_test = true,
+            "--demo-sample" => opts.demo_sample = true,
+            "--dump-frame" => {
+                if let Some(p) = args.next() {
+                    opts.dump_frame = Some(PathBuf::from(p));
+                }
+            }
+            "--demo-overlay" => {
+                opts.demo_overlay = args.next();
+            }
+            "--demo-theme" => {
+                opts.demo_theme = args.next();
+            }
+            _ => {}
+        }
+    }
+    opts
+}
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -16,11 +42,10 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let smoke_test = std::env::args().any(|a| a == "--smoke-test");
-
+    let opts = parse_args();
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
-    let mut app = AetermApp::new(proxy, smoke_test);
+    let mut app = AetermApp::new(proxy, opts);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

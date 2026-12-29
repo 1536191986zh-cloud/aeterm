@@ -1,16 +1,18 @@
 use crate::ime::TerminalImeState;
 use crate::ui::{
-    apply_egui_theme, configure_egui_fonts, draw_chrome, UiAction, UiFrameInput, UiState,
+    apply_egui_theme, configure_egui_fonts, draw_chrome, PaletteCmd, UiAction, UiFrameInput,
+    UiState,
 };
 use crate::win11::apply_win11_backdrop;
+use aeterm_core::snapshot::SingleWorkspaceSnapshot;
 use aeterm_core::{
     default_shell, discover_shells, encode_key, encode_mouse_sgr, encode_paste, load_snapshot,
-    save_snapshot, AppConfig, ConfigManager, DividerHit, KeyInput, LocalConPtyProvider, Modifiers,
-    NavDirection, PaneId, PaneSnapshot, Rect, SessionConfig, SessionEvent, SessionEventCallback,
-    SessionId, SessionProvider, ShellProfile, SplitDirection, SplitNode, SplitNodeSnapshot, Tab,
-    TabSnapshot, TerminalSession, Workspace, WorkspaceSnapshot,
+    save_snapshot, AppConfig, ConfigManager, CursorShapeSnapshot, CursorStyleConfig, DividerHit,
+    KeyInput, LocalConPtyProvider, Modifiers, NavDirection, PaneId, PaneSnapshot, Rect,
+    SearchMatch, SessionConfig, SessionEvent, SessionEventCallback, SessionId, SessionProvider,
+    ShellKind, ShellProfile, SplitDirection, SplitNode, SplitNodeSnapshot, Tab, TabSnapshot,
+    TerminalSession, ThemeConfig, Workspace, WorkspaceSnapshot,
 };
-use aeterm_core::snapshot::SingleWorkspaceSnapshot;
 use aeterm_render::{PaneRenderInput, TerminalRenderer};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
@@ -20,15 +22,29 @@ use egui_wgpu::wgpu::TextureFormat;
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiWinitState;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
+
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(420);
+const MULTI_CLICK_DIST: f32 = 6.0;
+
+#[derive(Debug, Default)]
+pub struct LaunchOptions {
+    pub smoke_test: bool,
+    pub demo_sample: bool,
+    pub dump_frame: Option<PathBuf>,
+    pub demo_overlay: Option<String>,
+    pub demo_theme: Option<String>,
+}
 
 #[derive(Debug)]
 pub enum AppEvent {
@@ -42,9 +58,12 @@ struct PaneRuntime {
     session_id: SessionId,
     shell_id: String,
     shell_name: String,
+    shell_kind: ShellKind,
     terminal: Arc<TerminalSession>,
     last_cols: usize,
     last_rows: usize,
+    last_history_size: usize,
+    last_display_offset: usize,
     exited: bool,
 }
 
@@ -58,6 +77,7 @@ struct GpuState {
     egui_ctx: egui::Context,
     egui_state: EguiWinitState,
     egui_renderer: EguiRenderer,
+    available_mono_fonts: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -67,10 +87,24 @@ struct ActiveDividerDrag {
     container: Rect,
 }
 
+#[derive(Clone, Copy)]
+struct ActiveScrollbarDrag {
+    pane_id: PaneId,
+    rect: Rect,
+    history_size: usize,
+}
+
+struct LastClick {
+    at: Instant,
+    pos: (f32, f32),
+    count: u8,
+}
+
 pub struct AetermApp {
     proxy: EventLoopProxy<AppEvent>,
-    smoke_test: bool,
+    opts: LaunchOptions,
     smoke_frames: u32,
+    started_at: Instant,
     config_manager: ConfigManager,
     config: AppConfig,
     shells: Vec<ShellProfile>,
@@ -82,31 +116,63 @@ pub struct AetermApp {
     gpu: Option<GpuState>,
     ui_state: UiState,
     modifiers: ModifiersState,
+    window_focused: bool,
     ime: TerminalImeState,
     last_term_viewport_phys: Rect,
     last_pane_rects: Vec<(PaneId, Rect)>,
     last_dividers: Vec<DividerHit>,
     dragging_divider: Option<ActiveDividerDrag>,
+    dragging_scrollbar: Option<ActiveScrollbarDrag>,
+    hovered_scrollbar_pane: Option<PaneId>,
     selecting_pane: Option<PaneId>,
+    last_click: Option<LastClick>,
     cursor_pos_phys: (f32, f32),
+    last_cursor_icon: CursorIcon,
     clipboard: Option<Clipboard>,
     base_font_size: f32,
+    search_matches: Vec<SearchMatch>,
+    search_active_idx: Option<usize>,
+    cursor_blink_visible: bool,
+    next_cursor_toggle: Instant,
+    egui_wants_pointer: bool,
 }
 
 impl AetermApp {
-    pub fn new(proxy: EventLoopProxy<AppEvent>, smoke_test: bool) -> Self {
-        let (mut config_manager, config) = ConfigManager::load_or_create();
+    pub fn new(proxy: EventLoopProxy<AppEvent>, opts: LaunchOptions) -> Self {
+        let (mut config_manager, mut config) = ConfigManager::load_or_create();
+        if let Some(theme_name) = &opts.demo_theme {
+            if let Some(preset) = ThemeConfig::by_name(theme_name) {
+                config.appearance.theme = preset;
+            }
+        }
         let reload_proxy = proxy.clone();
         config_manager.start_watching(Arc::new(move |cfg| {
             let _ = reload_proxy.send_event(AppEvent::ConfigReloaded(Box::new(cfg)));
         }));
         let shells = discover_shells();
         let base_font_size = config.font.size;
+        let mut ui_state = UiState::default();
+        if let Some(overlay) = &opts.demo_overlay {
+            match overlay.as_str() {
+                "find" => {
+                    ui_state.show_find = true;
+                    ui_state.find_query = "aeterm".into();
+                }
+                "palette" => {
+                    ui_state.show_palette = true;
+                }
+                "settings" => {
+                    ui_state.show_settings = true;
+                }
+                _ => {}
+            }
+        }
 
         Self {
             proxy,
-            smoke_test,
+            opts,
             smoke_frames: 0,
+            started_at: Instant::now(),
             config_manager,
             config,
             shells,
@@ -116,25 +182,40 @@ impl AetermApp {
             panes: HashMap::new(),
             session_to_pane: HashMap::new(),
             gpu: None,
-            ui_state: UiState::default(),
+            ui_state,
             modifiers: ModifiersState::empty(),
+            window_focused: true,
             ime: TerminalImeState::default(),
             last_term_viewport_phys: Rect::new(0.0, 0.0, 800.0, 600.0),
             last_pane_rects: Vec::new(),
             last_dividers: Vec::new(),
             dragging_divider: None,
+            dragging_scrollbar: None,
+            hovered_scrollbar_pane: None,
             selecting_pane: None,
+            last_click: None,
             cursor_pos_phys: (0.0, 0.0),
+            last_cursor_icon: CursorIcon::Default,
             clipboard: Clipboard::new().ok(),
             base_font_size,
+            search_matches: Vec::new(),
+            search_active_idx: None,
+            cursor_blink_visible: true,
+            next_cursor_toggle: Instant::now() + CURSOR_BLINK_INTERVAL,
+            egui_wants_pointer: false,
         }
+    }
+
+    fn reset_cursor_blink(&mut self) {
+        self.cursor_blink_visible = true;
+        self.next_cursor_toggle = Instant::now() + CURSOR_BLINK_INTERVAL;
     }
 
     fn init_workspaces(&mut self) {
         if !self.workspaces.is_empty() {
             return;
         }
-        if !self.smoke_test && self.config.general.restore_snapshot {
+        if !self.opts.smoke_test && self.config.general.restore_snapshot {
             if let Some(snap) = load_snapshot(&self.config_manager.snapshot_path()) {
                 self.restore_from_snapshot(snap);
                 if !self.workspaces.is_empty() {
@@ -148,10 +229,26 @@ impl AetermApp {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "Workspace".into());
         let shell = default_shell(&self.shells, self.config.general.default_shell.as_deref());
-        let pane_id = self.spawn_pane(shell.clone(), cwd.clone(), &[], 100, 30);
-        let tab = Tab::new(shell.name, pane_id);
-        self.workspaces.push(Workspace::new(name, cwd, tab));
+        let pane_id = self.spawn_pane(shell.clone(), cwd.clone(), &[], 120, 32);
+        if self.opts.demo_sample {
+            if let Some(rt) = self.panes.get(&pane_id) {
+                inject_demo_sample(&rt.terminal);
+            }
+            // Add a second demo tab so the connected Win11 tab strip is easy to inspect.
+            let second_shell = default_shell(&self.shells, Some("cmd"));
+            let second_pane = self.spawn_pane(second_shell.clone(), cwd.clone(), &[], 120, 32);
+            let mut ws = Workspace::new(name, cwd, Tab::new(shell.name, pane_id));
+            ws.tabs.push(Tab::new(second_shell.name, second_pane));
+            self.workspaces.push(ws);
+        } else {
+            let tab = Tab::new(shell.name, pane_id);
+            self.workspaces.push(Workspace::new(name, cwd, tab));
+        }
         self.active_workspace = 0;
+
+        if self.opts.demo_overlay.as_deref() == Some("find") {
+            self.refresh_search(self.ui_state.find_query.clone(), false);
+        }
     }
 
     fn restore_from_snapshot(&mut self, snap: WorkspaceSnapshot) {
@@ -168,6 +265,7 @@ impl AetermApp {
                     tabs.push(Tab {
                         id: tab_snap.id,
                         title: tab_snap.title,
+                        custom_title: None,
                         root,
                         active_pane: ap,
                     });
@@ -259,26 +357,31 @@ impl AetermApp {
             terminal.inject_preview_lines(preview_lines);
         }
 
-        let mut cfg = SessionConfig::new(&shell.program, cols as u16, rows as u16);
-        cfg.args = shell.args.clone();
-        cfg.cwd = Some(cwd);
+        if !self.opts.demo_sample {
+            let mut cfg = SessionConfig::new(&shell.program, cols as u16, rows as u16);
+            cfg.args = shell.args.clone();
+            cfg.cwd = Some(cwd);
 
-        let ev_proxy = self.proxy.clone();
-        let cb: SessionEventCallback = Arc::new(move |sid, event| match event {
-            SessionEvent::Output(data) => {
-                let _ = ev_proxy.send_event(AppEvent::PtyOutput(sid, data));
-            }
-            SessionEvent::Exited(code) => {
-                let _ = ev_proxy.send_event(AppEvent::PtyExited(sid, code));
-            }
-            SessionEvent::Error(err) => {
-                warn!(session = %sid, %err, "PTY error");
-            }
-        });
+            let ev_proxy = self.proxy.clone();
+            let cb: SessionEventCallback = Arc::new(move |sid, event| match event {
+                SessionEvent::Output(data) => {
+                    let _ = ev_proxy.send_event(AppEvent::PtyOutput(sid, data));
+                }
+                SessionEvent::Exited(code) => {
+                    let _ = ev_proxy.send_event(AppEvent::PtyExited(sid, code));
+                }
+                SessionEvent::Error(err) => {
+                    warn!(session = %sid, %err, "PTY error");
+                }
+            });
 
-        if let Err(err) = self.pty.spawn(session_id, cfg, cb) {
-            error!(shell = %shell.program, %err, "Failed to spawn shell");
-            terminal.advance(format!("\r\n\x1b[31mFailed to spawn {}: {err}\x1b[0m\r\n", shell.program).as_bytes());
+            if let Err(err) = self.pty.spawn(session_id, cfg, cb) {
+                error!(shell = %shell.program, %err, "Failed to spawn shell");
+                terminal.advance(
+                    format!("\r\n\x1b[31mFailed to spawn {}: {err}\x1b[0m\r\n", shell.program)
+                        .as_bytes(),
+                );
+            }
         }
 
         self.session_to_pane.insert(session_id, pane_id);
@@ -288,9 +391,12 @@ impl AetermApp {
                 session_id,
                 shell_id: shell.id,
                 shell_name: shell.name,
+                shell_kind: shell.kind,
                 terminal,
                 last_cols: cols,
                 last_rows: rows,
+                last_history_size: 0,
+                last_display_offset: 0,
                 exited: false,
             },
         );
@@ -314,7 +420,7 @@ impl AetermApp {
                         .iter()
                         .map(|tab| TabSnapshot {
                             id: tab.id,
-                            title: tab.title.clone(),
+                            title: tab.display_title().to_string(),
                             root: SplitNodeSnapshot::from_tree(&tab.root, &|pid| {
                                 if let Some(rt) = self.panes.get(&pid) {
                                     PaneSnapshot {
@@ -342,6 +448,16 @@ impl AetermApp {
         };
         if let Err(err) = save_snapshot(&self.config_manager.snapshot_path(), &snap) {
             warn!(%err, "Failed to save workspace snapshot");
+        }
+    }
+
+    fn save_config_now(&mut self) {
+        match self.config.save_to_path(&self.config_manager.config_path) {
+            Ok(()) => self.ui_state.set_toast("Saved config.toml"),
+            Err(err) => {
+                warn!(%err, "Failed to save config.toml");
+                self.ui_state.set_toast("Save failed");
+            }
         }
     }
 
@@ -445,7 +561,6 @@ impl AetermApp {
             self.kill_and_remove_pane(pid);
         }
         if became_empty {
-            // Keep at least one tab open in the workspace.
             self.new_tab(None);
         }
     }
@@ -454,6 +569,120 @@ impl AetermApp {
         if let Some(rt) = self.panes.remove(&pane_id) {
             self.session_to_pane.remove(&rt.session_id);
             let _ = self.pty.kill(rt.session_id);
+        }
+    }
+
+    fn refresh_search(&mut self, query: String, case_sensitive: bool) {
+        self.ui_state.find_query = query.clone();
+        self.ui_state.find_case_sensitive = case_sensitive;
+        if let Some(pid) = self.active_pane_id() {
+            if let Some(rt) = self.panes.get(&pid) {
+                self.search_matches = rt.terminal.search(&query, case_sensitive);
+                self.search_active_idx = if self.search_matches.is_empty() {
+                    None
+                } else {
+                    Some(self.search_matches.len() - 1)
+                };
+                if let Some(i) = self.search_active_idx {
+                    rt.terminal.scroll_to_line(self.search_matches[i].line);
+                }
+            }
+        } else {
+            self.search_matches.clear();
+            self.search_active_idx = None;
+        }
+        self.ui_state.find_match_count = self.search_matches.len();
+        self.ui_state.find_active_idx = self.search_active_idx;
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        let next = match self.search_active_idx {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None => 0,
+        };
+        self.search_active_idx = Some(next);
+        self.ui_state.find_active_idx = Some(next);
+        if let Some(pid) = self.active_pane_id() {
+            if let Some(rt) = self.panes.get(&pid) {
+                rt.terminal.scroll_to_line(self.search_matches[next].line);
+            }
+        }
+    }
+
+    fn apply_theme_by_name(&mut self, name: &str) {
+        if let Some(preset) = ThemeConfig::by_name(name) {
+            self.config.appearance.theme = preset.clone();
+            if let Some(gpu) = &self.gpu {
+                apply_egui_theme(&gpu.egui_ctx, &preset);
+            }
+            self.ui_state.set_toast(format!("Theme: {}", preset.name));
+        }
+    }
+
+    fn adjust_zoom(&mut self, new_size: f32) {
+        let clamped = new_size.clamp(9.0, 32.0).round();
+        self.config.font.size = clamped;
+        self.ui_state.show_zoom_hud(clamped, self.base_font_size);
+    }
+
+    fn execute_palette_cmd(&mut self, cmd: PaletteCmd) {
+        match cmd {
+            PaletteCmd::NewTab => self.new_tab(None),
+            PaletteCmd::ClosePane => {
+                if let Some(pid) = self.active_pane_id() {
+                    self.close_pane(pid);
+                }
+            }
+            PaletteCmd::SplitRight => self.split_focused(SplitDirection::Horizontal),
+            PaletteCmd::SplitDown => self.split_focused(SplitDirection::Vertical),
+            PaletteCmd::Find => {
+                self.ui_state.show_find = true;
+                self.ui_state.find_focus_pending = true;
+            }
+            PaletteCmd::ToggleSidebar => {
+                self.config.general.show_sidebar = !self.config.general.show_sidebar;
+            }
+            PaletteCmd::OpenSettings => {
+                self.ui_state.show_settings = !self.ui_state.show_settings;
+            }
+            PaletteCmd::CycleBackdrop => {
+                self.config.appearance.backdrop = self.config.appearance.backdrop.next();
+                if let Some(gpu) = &self.gpu {
+                    apply_win11_backdrop(&gpu.window, self.config.appearance.backdrop);
+                }
+                self.ui_state.set_toast(format!(
+                    "Backdrop: {}",
+                    self.config.appearance.backdrop.label()
+                ));
+            }
+            PaletteCmd::ClearTerminal => {
+                if let Some(pid) = self.active_pane_id() {
+                    if let Some(rt) = self.panes.get(&pid) {
+                        rt.terminal.clear_screen();
+                    }
+                }
+            }
+            PaletteCmd::CopySelection => self.copy_selection(),
+            PaletteCmd::PasteClipboard => self.paste_clipboard(),
+            PaletteCmd::JumpToBottom => {
+                if let Some(pid) = self.active_pane_id() {
+                    if let Some(rt) = self.panes.get(&pid) {
+                        rt.terminal.scroll_to_bottom();
+                    }
+                }
+            }
+            PaletteCmd::ZoomIn => self.adjust_zoom(self.config.font.size + 1.0),
+            PaletteCmd::ZoomOut => self.adjust_zoom(self.config.font.size - 1.0),
+            PaletteCmd::ZoomReset => self.adjust_zoom(self.base_font_size),
+            PaletteCmd::ApplyThemeCharcoal => self.apply_theme_by_name("Windows Charcoal"),
+            PaletteCmd::ApplyThemeCampbell => self.apply_theme_by_name("Campbell"),
+            PaletteCmd::ApplyThemeOneHalf => self.apply_theme_by_name("One Half Dark"),
+            PaletteCmd::ApplyThemeLight => self.apply_theme_by_name("Windows Light"),
         }
     }
 
@@ -481,6 +710,11 @@ impl AetermApp {
                     self.workspaces.push(Workspace::new(name, cwd, tab));
                     self.active_workspace = self.workspaces.len() - 1;
                 }
+                UiAction::RenameWorkspace { idx, name } => {
+                    if let Some(ws) = self.workspaces.get_mut(idx) {
+                        ws.name = name;
+                    }
+                }
                 UiAction::DeleteWorkspace(idx) => {
                     if self.workspaces.len() > 1 && idx < self.workspaces.len() {
                         let ws = self.workspaces.remove(idx);
@@ -493,6 +727,9 @@ impl AetermApp {
                             self.active_workspace.min(self.workspaces.len() - 1);
                     }
                 }
+                UiAction::OpenInExplorer(dir) => {
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                }
                 UiAction::SelectTab(idx) => {
                     if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
                         if idx < ws.tabs.len() {
@@ -501,18 +738,81 @@ impl AetermApp {
                     }
                 }
                 UiAction::CloseTab(idx) => self.close_tab(idx),
+                UiAction::RenameTab { idx, title } => {
+                    if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
+                        if let Some(tab) = ws.tabs.get_mut(idx) {
+                            tab.custom_title = title;
+                        }
+                    }
+                }
                 UiAction::NewTab(shell_id) => self.new_tab(shell_id),
                 UiAction::SplitFocused(dir) => self.split_focused(dir),
-                UiAction::CycleBackdrop => {
-                    self.config.appearance.backdrop = self.config.appearance.backdrop.next();
-                    if let Some(gpu) = &self.gpu {
-                        apply_win11_backdrop(&gpu.window, self.config.appearance.backdrop);
-                    }
-                    self.ui_state.set_toast(format!(
-                        "Backdrop: {}",
-                        self.config.appearance.backdrop.label()
-                    ));
+                UiAction::CycleBackdrop => self.execute_palette_cmd(PaletteCmd::CycleBackdrop),
+                UiAction::OpenFind => self.execute_palette_cmd(PaletteCmd::Find),
+                UiAction::SearchQueryChanged {
+                    query,
+                    case_sensitive,
+                } => self.refresh_search(query, case_sensitive),
+                UiAction::SearchNext => self.step_search(true),
+                UiAction::SearchPrev => self.step_search(false),
+                UiAction::CloseFind => {
+                    self.ui_state.show_find = false;
+                    self.search_matches.clear();
+                    self.search_active_idx = None;
                 }
+                UiAction::OpenPalette => {
+                    self.ui_state.show_palette = true;
+                    self.ui_state.palette_focus_pending = true;
+                    self.ui_state.palette_query.clear();
+                    self.ui_state.palette_selected = 0;
+                }
+                UiAction::ClosePalette => {
+                    self.ui_state.show_palette = false;
+                }
+                UiAction::ExecutePalette(cmd) => self.execute_palette_cmd(cmd),
+                UiAction::ToggleSettings => {
+                    self.ui_state.show_settings = !self.ui_state.show_settings;
+                }
+                UiAction::ApplyTheme(name) => self.apply_theme_by_name(&name),
+                UiAction::UpdateFontFamily(family) => {
+                    self.config.font.family = family;
+                }
+                UiAction::UpdateFontSize(size) => {
+                    self.config.font.size = size.clamp(9.0, 32.0);
+                    self.base_font_size = self.config.font.size;
+                }
+                UiAction::UpdateLineHeight(lh) => {
+                    self.config.font.line_height = lh.clamp(1.0, 1.8);
+                }
+                UiAction::UpdatePadding { x, y } => {
+                    self.config.appearance.padding_x = x.clamp(0.0, 40.0);
+                    self.config.appearance.padding_y = y.clamp(0.0, 40.0);
+                }
+                UiAction::SetCursorStyle(style) => {
+                    self.config.appearance.cursor_style = style;
+                    self.reset_cursor_blink();
+                }
+                UiAction::ToggleCursorBlink => {
+                    self.config.appearance.cursor_blink = !self.config.appearance.cursor_blink;
+                    self.reset_cursor_blink();
+                }
+                UiAction::SaveConfig => self.save_config_now(),
+                UiAction::ClearTerminal => self.execute_palette_cmd(PaletteCmd::ClearTerminal),
+                UiAction::CopySelection => self.copy_selection(),
+                UiAction::PasteClipboard => self.paste_clipboard(),
+                UiAction::CopyCwd => {
+                    if let Some(pid) = self.active_pane_id() {
+                        if let Some(rt) = self.panes.get(&pid) {
+                            let cwd = rt.terminal.cwd().to_string_lossy().to_string();
+                            if let Some(cb) = &mut self.clipboard {
+                                let _ = cb.set_text(cwd);
+                                self.ui_state.set_toast("Copied directory");
+                            }
+                        }
+                    }
+                }
+                UiAction::JumpToBottom => self.execute_palette_cmd(PaletteCmd::JumpToBottom),
+                UiAction::ZoomReset => self.adjust_zoom(self.base_font_size),
                 UiAction::WindowDrag => {
                     if let Some(gpu) = &self.gpu {
                         let _ = gpu.window.drag_window();
@@ -541,6 +841,14 @@ impl AetermApp {
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
 
+        if matches!(key, Key::Named(NamedKey::F2)) {
+            self.ui_state.show_palette = !self.ui_state.show_palette;
+            self.ui_state.palette_focus_pending = self.ui_state.show_palette;
+            self.ui_state.palette_query.clear();
+            self.ui_state.palette_selected = 0;
+            return true;
+        }
+
         if ctrl && shift {
             if let Key::Character(c) = key {
                 match c.to_ascii_lowercase().as_str() {
@@ -560,6 +868,18 @@ impl AetermApp {
                     }
                     "e" => {
                         self.split_focused(SplitDirection::Vertical);
+                        return true;
+                    }
+                    "f" => {
+                        self.ui_state.show_find = true;
+                        self.ui_state.find_focus_pending = true;
+                        return true;
+                    }
+                    "p" => {
+                        self.ui_state.show_palette = true;
+                        self.ui_state.palette_focus_pending = true;
+                        self.ui_state.palette_query.clear();
+                        self.ui_state.palette_selected = 0;
                         return true;
                     }
                     "c" => {
@@ -593,21 +913,58 @@ impl AetermApp {
 
         if ctrl && !alt && !shift {
             if let Key::Character(c) = key {
-                match c.to_ascii_lowercase().as_str() {
+                let s = c.to_ascii_lowercase();
+                // Smart Ctrl+C: copy if selection exists, otherwise let PTY receive SIGINT (0x03).
+                if s == "c" {
+                    let has_sel = self
+                        .active_pane_id()
+                        .and_then(|pid| self.panes.get(&pid))
+                        .is_some_and(|rt| rt.terminal.has_selection());
+                    if has_sel && !self.ui_state.any_modal_open() {
+                        self.copy_selection();
+                        if let Some(pid) = self.active_pane_id() {
+                            if let Some(rt) = self.panes.get(&pid) {
+                                rt.terminal.clear_selection();
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                if s == "v" && !self.ui_state.any_modal_open() && !self.ui_state.show_find {
+                    self.paste_clipboard();
+                    return true;
+                }
+                if let Some(digit) = s.chars().next().and_then(|ch| ch.to_digit(10)) {
+                    if (1..=9).contains(&digit) && !self.ui_state.any_modal_open() {
+                        let idx = (digit - 1) as usize;
+                        if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
+                            if idx < ws.tabs.len() {
+                                ws.active_tab = idx;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                match s.as_str() {
+                    "," => {
+                        self.ui_state.show_settings = !self.ui_state.show_settings;
+                        return true;
+                    }
                     "b" => {
                         self.config.general.show_sidebar = !self.config.general.show_sidebar;
                         return true;
                     }
                     "=" | "+" => {
-                        self.config.font.size = (self.config.font.size + 1.0).min(36.0);
+                        self.adjust_zoom(self.config.font.size + 1.0);
                         return true;
                     }
                     "-" => {
-                        self.config.font.size = (self.config.font.size - 1.0).max(8.0);
+                        self.adjust_zoom(self.config.font.size - 1.0);
                         return true;
                     }
                     "0" => {
-                        self.config.font.size = self.base_font_size;
+                        self.adjust_zoom(self.base_font_size);
                         return true;
                     }
                     _ => {}
@@ -662,7 +1019,7 @@ impl AetermApp {
             .as_ref()
             .map(|g| g.window.scale_factor() as f32)
             .unwrap_or(1.0);
-        let div_px = self.config.appearance.divider_px * scale;
+        let div_px = self.config.appearance.divider_px.max(1.0) * scale;
         if let Some(next) = tab
             .root
             .focus_direction(self.last_term_viewport_phys, div_px, tab.active_pane, dir)
@@ -681,7 +1038,7 @@ impl AetermApp {
         if let Some(text) = rt.terminal.selected_text() {
             if let Some(cb) = &mut self.clipboard {
                 let _ = cb.set_text(text);
-                self.ui_state.set_toast("Copied selection");
+                self.ui_state.set_toast("Copied");
             }
         }
     }
@@ -704,6 +1061,7 @@ impl AetermApp {
         };
         let bytes = encode_paste(&text, rt.terminal.mode());
         let _ = self.pty.write(rt.session_id, &bytes);
+        self.reset_cursor_blink();
     }
 
     fn pane_cell_at(&self, pane_id: PaneId, px: f32, py: f32) -> Option<(usize, usize)> {
@@ -752,7 +1110,81 @@ impl AetermApp {
         }
     }
 
+    fn update_cursor_icon(&mut self) {
+        let (px, py) = self.cursor_pos_phys;
+        let desired = if let Some(dir) = self.borderless_resize_direction(px, py) {
+            match dir {
+                ResizeDirection::West | ResizeDirection::East => CursorIcon::EwResize,
+                ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+                ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+                ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+            }
+        } else if let Some(drag) = &self.dragging_divider {
+            match drag.direction {
+                SplitDirection::Horizontal => CursorIcon::EwResize,
+                SplitDirection::Vertical => CursorIcon::NsResize,
+            }
+        } else if !self.egui_wants_pointer
+            && self
+                .last_dividers
+                .iter()
+                .any(|d| d.rect.inflate_hit(4.0).contains(px, py))
+        {
+            let d = self
+                .last_dividers
+                .iter()
+                .find(|d| d.rect.inflate_hit(4.0).contains(px, py))
+                .unwrap();
+            match d.direction {
+                SplitDirection::Horizontal => CursorIcon::EwResize,
+                SplitDirection::Vertical => CursorIcon::NsResize,
+            }
+        } else if self.hovered_scrollbar_pane.is_some() || self.dragging_scrollbar.is_some() {
+            CursorIcon::Default
+        } else if !self.egui_wants_pointer && self.last_term_viewport_phys.contains(px, py) {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        };
+
+        if desired != self.last_cursor_icon {
+            self.last_cursor_icon = desired;
+            if let Some(gpu) = &self.gpu {
+                gpu.window.set_cursor(desired);
+            }
+        }
+    }
+
+    fn sync_tab_titles(&mut self) {
+        if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
+            for tab in &mut ws.tabs {
+                if tab.custom_title.is_some() {
+                    continue;
+                }
+                if let Some(rt) = self.panes.get(&tab.active_pane) {
+                    let live = rt.terminal.title();
+                    if !live.is_empty() {
+                        let friendly = friendly_tab_title(&live, &rt.shell_name);
+                        if tab.title != friendly {
+                            tab.title = friendly;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn configured_cursor_shape(&self) -> CursorShapeSnapshot {
+        match self.config.appearance.cursor_style {
+            CursorStyleConfig::Beam => CursorShapeSnapshot::Beam,
+            CursorStyleConfig::Block => CursorShapeSnapshot::Block,
+            CursorStyleConfig::Underline => CursorShapeSnapshot::Underline,
+        }
+    }
+
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_tab_titles();
+
         let (surface_size, scale) = match &self.gpu {
             Some(g) => (
                 [g.surface_config.width, g.surface_config.height],
@@ -764,19 +1196,44 @@ impl AetermApp {
             return;
         }
 
-        // Gather read-only metadata for egui chrome before borrowing gpu mutably.
         let active_pane = self.active_pane_id();
-        let (active_shell_name, active_cwd_str, active_dims) = active_pane
-            .and_then(|pid| self.panes.get(&pid))
-            .map(|rt| {
-                (
-                    rt.shell_name.clone(),
-                    rt.terminal.cwd().to_string_lossy().to_string(),
-                    (rt.last_cols, rt.last_rows),
-                )
-            })
-            .unwrap_or_else(|| ("Shell".into(), String::new(), (80, 24)));
+        let (active_shell_name, active_shell_kind, active_cwd_str, active_dims, active_offset) =
+            active_pane
+                .and_then(|pid| self.panes.get(&pid))
+                .map(|rt| {
+                    (
+                        rt.shell_name.clone(),
+                        rt.shell_kind,
+                        rt.terminal.cwd().to_string_lossy().to_string(),
+                        (rt.last_cols, rt.last_rows),
+                        rt.last_display_offset,
+                    )
+                })
+                .unwrap_or_else(|| ("Shell".into(), ShellKind::Cmd, String::new(), (80, 24), 0));
         let config_path_str = self.config_manager.config_path.to_string_lossy().to_string();
+
+        let tab_shell_kinds: Vec<ShellKind> = self
+            .workspaces
+            .get(self.active_workspace)
+            .map(|ws| {
+                ws.tabs
+                    .iter()
+                    .map(|t| {
+                        self.panes
+                            .get(&t.active_pane)
+                            .map(|rt| rt.shell_kind)
+                            .unwrap_or(ShellKind::Cmd)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let cursor_override = Some(self.configured_cursor_shape());
+        let cursor_visible_now = if self.config.appearance.cursor_blink && self.window_focused {
+            self.cursor_blink_visible
+        } else {
+            true
+        };
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -796,18 +1253,32 @@ impl AetermApp {
                     workspaces: &self.workspaces,
                     active_workspace: self.active_workspace,
                     shells: &self.shells,
+                    available_mono_fonts: &gpu.available_mono_fonts,
                     show_sidebar: self.config.general.show_sidebar,
                     sidebar_width: self.config.general.sidebar_width,
                     backdrop: self.config.appearance.backdrop,
                     maximized,
                     active_shell_name: &active_shell_name,
+                    active_shell_kind,
+                    tab_shell_kinds: &tab_shell_kinds,
                     active_cwd: &active_cwd_str,
                     active_dims,
+                    active_display_offset: active_offset,
                     config_path: &config_path_str,
+                    theme: &self.config.appearance.theme,
+                    font_family: &self.config.font.family,
+                    font_size: self.config.font.size,
+                    base_font_size: self.base_font_size,
+                    line_height: self.config.font.line_height,
+                    padding_x: self.config.appearance.padding_x,
+                    padding_y: self.config.appearance.padding_y,
+                    cursor_style: self.config.appearance.cursor_style,
+                    cursor_blink: self.config.appearance.cursor_blink,
                 },
             ));
         });
         let ui_out = ui_out.expect("egui frame output produced");
+        self.egui_wants_pointer = ui_out.egui_wants_pointer;
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
 
@@ -819,8 +1290,7 @@ impl AetermApp {
         );
         self.last_term_viewport_phys = term_vp_phys;
 
-        // Compute pane rects and resize ConPTY sessions only when (cols, rows) changed.
-        let div_px = (self.config.appearance.divider_px * scale).max(2.0);
+        let div_px = (self.config.appearance.divider_px.max(1.0) * scale).round();
         let (pane_rects, dividers) = self
             .workspaces
             .get(self.active_workspace)
@@ -846,21 +1316,24 @@ impl AetermApp {
                     rt.last_cols = cols;
                     rt.last_rows = rows;
                     rt.terminal.resize(cols, rows);
-                    let _ = self.pty.resize(rt.session_id, cols as u16, rows as u16);
+                    if !self.opts.demo_sample {
+                        let _ = self.pty.resize(rt.session_id, cols as u16, rows as u16);
+                    }
                 }
             }
         }
 
-        // Snapshot all visible panes cleanly
         let snapshots: Vec<(PaneId, Rect, aeterm_core::RenderSnapshot)> = pane_rects
             .iter()
             .filter_map(|(pid, rect)| {
-                let rt = self.panes.get(pid)?;
-                Some((*pid, *rect, rt.terminal.snapshot(&self.config.appearance.theme)))
+                let rt = self.panes.get_mut(pid)?;
+                let snap = rt.terminal.snapshot(&self.config.appearance.theme);
+                rt.last_history_size = snap.history_size;
+                rt.last_display_offset = snap.display_offset;
+                Some((*pid, *rect, snap))
             })
             .collect();
 
-        // Anchor OS IME popup to focused pane cursor when egui isn't capturing text input.
         if !ui_out.egui_wants_keyboard {
             if let Some((_, rect, snap)) = snapshots
                 .iter()
@@ -885,17 +1358,28 @@ impl AetermApp {
 
         let render_inputs: Vec<PaneRenderInput<'_>> = snapshots
             .iter()
-            .map(|(pid, rect, snap)| PaneRenderInput {
-                rect: *rect,
-                snapshot: snap,
-                focused: Some(*pid) == active_pane,
-                padding_x: pad_x,
-                padding_y: pad_y,
-                preedit: if Some(*pid) == active_pane {
-                    preedit
-                } else {
-                    None
-                },
+            .map(|(pid, rect, snap)| {
+                let is_focused = Some(*pid) == active_pane;
+                PaneRenderInput {
+                    rect: *rect,
+                    snapshot: snap,
+                    focused: is_focused,
+                    padding_x: pad_x,
+                    padding_y: pad_y,
+                    preedit: if is_focused { preedit } else { None },
+                    cursor_style_override: cursor_override,
+                    cursor_blink_visible: cursor_visible_now,
+                    search_matches: if is_focused { &self.search_matches } else { &[] },
+                    active_search_match: if is_focused {
+                        self.search_active_idx
+                    } else {
+                        None
+                    },
+                    scrollbar_hover: self.hovered_scrollbar_pane == Some(*pid)
+                        || self
+                            .dragging_scrollbar
+                            .is_some_and(|d| d.pane_id == *pid),
+                }
             })
             .collect();
 
@@ -924,6 +1408,45 @@ impl AetermApp {
         let textures_to_free = std::mem::take(&mut full_output.textures_delta.free);
         full_output.textures_delta.clear();
 
+        let bg_rgb = self.config.appearance.theme.background_rgb();
+        let clear_alpha =
+            if matches!(self.config.appearance.backdrop, aeterm_core::BackdropMode::None) {
+                1.0
+            } else {
+                self.config.appearance.background_opacity.clamp(0.0, 1.0) as f64
+            };
+        let clear_color = wgpu::Color {
+            r: bg_rgb[0] as f64 / 255.0 * clear_alpha,
+            g: bg_rgb[1] as f64 / 255.0 * clear_alpha,
+            b: bg_rgb[2] as f64 / 255.0 * clear_alpha,
+            a: clear_alpha,
+        };
+
+        let is_final_smoke_frame = self.opts.smoke_test
+            && if self.opts.dump_frame.is_some() && !self.opts.demo_sample {
+                self.smoke_frames + 1 >= 6 && self.started_at.elapsed() >= Duration::from_millis(750)
+            } else {
+                self.smoke_frames + 1 >= 3
+            };
+        let should_dump = self.opts.dump_frame.is_some() && is_final_smoke_frame;
+
+        if should_dump {
+            if let Some(dump_path) = self.opts.dump_frame.clone() {
+                if let Err(err) = render_and_dump_png(
+                    gpu,
+                    surface_size,
+                    clear_color,
+                    &paint_jobs,
+                    &screen_desc,
+                    &dump_path,
+                ) {
+                    warn!(path = %dump_path.display(), %err, "Failed to dump frame PNG");
+                } else {
+                    info!(path = %dump_path.display(), "Dumped verification frame PNG");
+                }
+            }
+        }
+
         let frame = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -946,66 +1469,24 @@ impl AetermApp {
                 label: Some("aeterm-frame-encoder"),
             });
 
-        gpu.egui_renderer
-            .update_buffers(&gpu.device, &gpu.queue, &mut encoder, &paint_jobs, &screen_desc);
+        gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_desc,
+        );
 
-        let bg_rgb = self.config.appearance.theme.background_rgb();
-        let clear_alpha = if matches!(self.config.appearance.backdrop, aeterm_core::BackdropMode::None) {
-            1.0
-        } else {
-            self.config.appearance.background_opacity.clamp(0.0, 0.92) as f64
-        };
-        let clear_color = wgpu::Color {
-            r: bg_rgb[0] as f64 / 255.0 * clear_alpha,
-            g: bg_rgb[1] as f64 / 255.0 * clear_alpha,
-            b: bg_rgb[2] as f64 / 255.0 * clear_alpha,
-            a: clear_alpha,
-        };
-
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("aeterm-term-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            gpu.term_renderer.render(&mut rpass);
-        }
-
-        {
-            let mut rpass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("aeterm-egui-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-
-            rpass.set_scissor_rect(0, 0, surface_size[0], surface_size[1]);
-            gpu.egui_renderer
-                .render(&mut rpass, &paint_jobs, &screen_desc);
-        }
+        render_passes(
+            &mut encoder,
+            &view,
+            surface_size,
+            clear_color,
+            &gpu.term_renderer,
+            &gpu.egui_renderer,
+            &paint_jobs,
+            &screen_desc,
+        );
 
         for id in &textures_to_free {
             gpu.egui_renderer.free_texture(id);
@@ -1014,19 +1495,22 @@ impl AetermApp {
         gpu.queue.submit(std::iter::once(encoder.finish()));
         gpu.queue.present(frame);
 
-        // Execute UI actions after dropping render borrow.
         self.handle_ui_actions(ui_out.actions, event_loop);
 
-        if self.smoke_test {
+        if self.opts.smoke_test {
             self.smoke_frames += 1;
-            if self.smoke_frames >= 3 {
+            if is_final_smoke_frame {
                 self.save_current_snapshot();
                 println!(
-                    "AETERM_SMOKE_TEST_OK frames={} shells={} workspaces={} panes={}",
+                    "AETERM_SMOKE_TEST_OK frames={} shells={} workspaces={} panes={} font={}",
                     self.smoke_frames,
                     self.shells.len(),
                     self.workspaces.len(),
-                    self.panes.len()
+                    self.panes.len(),
+                    self.gpu
+                        .as_ref()
+                        .and_then(|g| g.term_renderer.resolved_primary_font())
+                        .unwrap_or("unknown")
                 );
                 event_loop.exit();
             } else if let Some(gpu) = &self.gpu {
@@ -1070,6 +1554,28 @@ impl ApplicationHandler<AppEvent> for AetermApp {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.opts.smoke_test {
+            if let Some(g) = &self.gpu {
+                g.window.request_redraw();
+            }
+            return;
+        }
+        if self.config.appearance.cursor_blink && self.window_focused {
+            let now = Instant::now();
+            if now >= self.next_cursor_toggle {
+                self.cursor_blink_visible = !self.cursor_blink_visible;
+                self.next_cursor_toggle = now + CURSOR_BLINK_INTERVAL;
+                if let Some(g) = &self.gpu {
+                    g.window.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_cursor_toggle));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PtyOutput(sid, data) => {
@@ -1078,6 +1584,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         rt.terminal.advance(&data);
                     }
                 }
+                self.reset_cursor_blink();
                 if let Some(g) = &self.gpu {
                     g.window.request_redraw();
                 }
@@ -1108,15 +1615,14 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     new_cfg.appearance.backdrop != self.config.appearance.backdrop;
                 self.base_font_size = new_cfg.font.size;
                 self.config = new_cfg;
-                if backdrop_changed {
-                    if let Some(g) = &self.gpu {
+                if let Some(g) = &self.gpu {
+                    apply_egui_theme(&g.egui_ctx, &self.config.appearance.theme);
+                    if backdrop_changed {
                         apply_win11_backdrop(&g.window, self.config.appearance.backdrop);
                     }
-                }
-                self.ui_state.set_toast("Config reloaded");
-                if let Some(g) = &self.gpu {
                     g.window.request_redraw();
                 }
+                self.ui_state.set_toast("Config reloaded");
             }
         }
     }
@@ -1127,15 +1633,17 @@ impl ApplicationHandler<AppEvent> for AetermApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        if matches!(event, WindowEvent::ModifiersChanged(m) if { self.modifiers = m.state(); false })
-        {
-            return;
-        }
         if let WindowEvent::ModifiersChanged(m) = &event {
             self.modifiers = m.state();
         }
+        if let WindowEvent::Focused(focused) = event {
+            self.window_focused = focused;
+            self.reset_cursor_blink();
+            if let Some(g) = &self.gpu {
+                g.window.request_redraw();
+            }
+        }
 
-        // Intercept global shortcuts before egui consumes them.
         if let WindowEvent::KeyboardInput {
             event: ref key_ev, ..
         } = event
@@ -1153,7 +1661,10 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             if resp.repaint {
                 gpu.window.request_redraw();
             }
-            (resp.consumed, gpu.egui_ctx.egui_wants_keyboard_input())
+            (
+                resp.consumed,
+                gpu.egui_ctx.egui_wants_keyboard_input() || self.ui_state.show_palette,
+            )
         } else {
             (false, false)
         };
@@ -1188,6 +1699,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                                 if let Some(pid) = self.active_pane_id() {
                                     if let Some(rt) = self.panes.get(&pid) {
                                         let _ = self.pty.write(rt.session_id, text.as_bytes());
+                                        self.reset_cursor_blink();
                                     }
                                 }
                             }
@@ -1204,6 +1716,18 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 let px = position.x as f32;
                 let py = position.y as f32;
                 self.cursor_pos_phys = (px, py);
+
+                if let Some(sb) = self.dragging_scrollbar {
+                    let frac = 1.0 - ((py - sb.rect.y) / sb.rect.height.max(1.0)).clamp(0.0, 1.0);
+                    let target_offset = (frac * sb.history_size as f32).round() as usize;
+                    if let Some(rt) = self.panes.get(&sb.pane_id) {
+                        rt.terminal.scroll_to_offset(target_offset);
+                    }
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
+                    return;
+                }
 
                 if let Some(drag) = self.dragging_divider.clone() {
                     let ratio = match drag.direction {
@@ -1227,6 +1751,25 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     return;
                 }
 
+                // Track scrollbar hover zone (rightmost 12px of any pane with history)
+                let prev_hover = self.hovered_scrollbar_pane;
+                self.hovered_scrollbar_pane = self.last_pane_rects.iter().find_map(|(pid, r)| {
+                    let rt = self.panes.get(pid)?;
+                    if rt.last_history_size > 0
+                        && r.contains(px, py)
+                        && px >= r.x + r.width - 14.0
+                    {
+                        Some(*pid)
+                    } else {
+                        None
+                    }
+                });
+                if prev_hover != self.hovered_scrollbar_pane {
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
+                }
+
                 if let Some(pid) = self.selecting_pane {
                     if let Some((col, row)) = self.pane_cell_at(pid, px, py) {
                         if let Some(rt) = self.panes.get(&pid) {
@@ -1237,6 +1780,8 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         }
                     }
                 }
+
+                self.update_cursor_icon();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let (px, py) = self.cursor_pos_phys;
@@ -1250,15 +1795,40 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 }
                 if state == ElementState::Released {
                     self.dragging_divider = None;
+                    self.dragging_scrollbar = None;
                     self.selecting_pane = None;
                     return;
                 }
                 if egui_consumed {
                     return;
                 }
+                if button == MouseButton::Left && self.ui_state.context_menu_pos.is_some() {
+                    self.ui_state.context_menu_pos = None;
+                }
 
                 if button == MouseButton::Left {
-                    // Check split divider hit first
+                    // Check overlay scrollbar click/drag
+                    if let Some((pid, rect)) = self
+                        .hovered_scrollbar_pane
+                        .and_then(|hp| self.last_pane_rects.iter().find(|(id, _)| *id == hp).copied())
+                    {
+                        if let Some(rt) = self.panes.get(&pid) {
+                            let frac = 1.0 - ((py - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
+                            let offset = (frac * rt.last_history_size as f32).round() as usize;
+                            rt.terminal.scroll_to_offset(offset);
+                            self.dragging_scrollbar = Some(ActiveScrollbarDrag {
+                                pane_id: pid,
+                                rect,
+                                history_size: rt.last_history_size,
+                            });
+                            if let Some(g) = &self.gpu {
+                                g.window.request_redraw();
+                            }
+                            return;
+                        }
+                    }
+
+                    // Check split divider hit
                     if let Some(hit) = self
                         .last_dividers
                         .iter()
@@ -1272,13 +1842,35 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         return;
                     }
 
-                    // Focus clicked pane & start text selection
+                    // Focus clicked pane & detect single/double/triple-click selection
                     if let Some((pid, _)) = self
                         .last_pane_rects
                         .iter()
                         .find(|(_, r)| r.contains(px, py))
                         .copied()
                     {
+                        let now = Instant::now();
+                        let click_count = match &self.last_click {
+                            Some(prev)
+                                if now.duration_since(prev.at) <= MULTI_CLICK_WINDOW
+                                    && (prev.pos.0 - px).abs() <= MULTI_CLICK_DIST
+                                    && (prev.pos.1 - py).abs() <= MULTI_CLICK_DIST =>
+                            {
+                                (prev.count % 3) + 1
+                            }
+                            _ => 1,
+                        };
+                        self.last_click = Some(LastClick {
+                            at: now,
+                            pos: (px, py),
+                            count: click_count,
+                        });
+                        let sel_type = match click_count {
+                            2 => SelectionType::Semantic,
+                            3 => SelectionType::Lines,
+                            _ => SelectionType::Simple,
+                        };
+
                         if let Some(tab) = self
                             .workspaces
                             .get_mut(self.active_workspace)
@@ -1289,12 +1881,20 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         if let Some((col, row)) = self.pane_cell_at(pid, px, py) {
                             if let Some(rt) = self.panes.get(&pid) {
                                 let mode = rt.terminal.mode();
-                                if mode.intersects(TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG) {
+                                if click_count == 1
+                                    && mode.intersects(
+                                        TermMode::MOUSE_REPORT_CLICK
+                                            | TermMode::MOUSE_MOTION
+                                            | TermMode::MOUSE_DRAG,
+                                    )
+                                {
                                     let bytes = encode_mouse_sgr(0, col, row, true);
                                     let _ = self.pty.write(rt.session_id, &bytes);
                                 } else {
-                                    rt.terminal.start_selection(col, row, SelectionType::Simple);
-                                    self.selecting_pane = Some(pid);
+                                    rt.terminal.start_selection(col, row, sel_type);
+                                    if click_count == 1 {
+                                        self.selecting_pane = Some(pid);
+                                    }
                                 }
                             }
                         }
@@ -1303,24 +1903,36 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         }
                     }
                 } else if button == MouseButton::Right {
-                    if let Some(pid) = self.active_pane_id() {
-                        let has_sel = self
-                            .panes
-                            .get(&pid)
-                            .is_some_and(|rt| rt.terminal.has_selection());
-                        if has_sel {
-                            self.copy_selection();
-                            if let Some(rt) = self.panes.get(&pid) {
-                                rt.terminal.clear_selection();
-                            }
-                        } else {
-                            self.paste_clipboard();
+                    if let Some(gpu) = &self.gpu {
+                        let scale = gpu.window.scale_factor() as f32;
+                        if self.last_term_viewport_phys.contains(px, py) {
+                            self.ui_state.context_menu_pos =
+                                Some(egui::pos2(px / scale, py / scale));
+                            gpu.window.request_redraw();
                         }
                     }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if egui_consumed || !self.last_term_viewport_phys.contains(self.cursor_pos_phys.0, self.cursor_pos_phys.1) {
+                if self.modifiers.control_key() && !self.egui_wants_pointer {
+                    let y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => (p.y / 24.0) as f32,
+                    };
+                    if y.abs() > 0.1 {
+                        let step = if y > 0.0 { 1.0 } else { -1.0 };
+                        self.adjust_zoom(self.config.font.size + step);
+                        if let Some(g) = &self.gpu {
+                            g.window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                if egui_consumed
+                    || !self
+                        .last_term_viewport_phys
+                        .contains(self.cursor_pos_phys.0, self.cursor_pos_phys.1)
+                {
                     return;
                 }
                 let lines = match delta {
@@ -1349,7 +1961,6 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 if egui_wants_kb || key_ev.state != ElementState::Pressed {
                     return;
                 }
-                // Let IME commit deliver composition text without double-typing.
                 if self.ime.active_preedit().is_some() {
                     return;
                 }
@@ -1364,12 +1975,12 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     alt: self.modifiers.alt_key(),
                     shift: self.modifiers.shift_key(),
                 };
-                let key_input = map_winit_key(&key_ev.logical_key, mods);
-                if let Some(input) = key_input {
+                if let Some(input) = map_winit_key(&key_ev.logical_key, mods) {
                     if let Some(bytes) = encode_key(input, mods, rt.terminal.mode()) {
                         rt.terminal.clear_selection();
                         rt.terminal.scroll_to_bottom();
                         let _ = self.pty.write(rt.session_id, &bytes);
+                        self.reset_cursor_blink();
                     }
                 }
             }
@@ -1391,6 +2002,30 @@ impl RectExt for Rect {
             self.height + pad * 2.0,
         )
     }
+}
+
+fn friendly_tab_title(raw: &str, fallback_shell_name: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback_shell_name.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if (trimmed.contains('\\') || trimmed.contains('/')) && lower.ends_with(".exe") {
+        let exe = Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        return match exe.as_str() {
+            "pwsh.exe" => "PowerShell 7".to_string(),
+            "powershell.exe" => "Windows PowerShell".to_string(),
+            "cmd.exe" => "Command Prompt".to_string(),
+            "bash.exe" => "Git Bash".to_string(),
+            "wsl.exe" => "WSL".to_string(),
+            _ => fallback_shell_name.to_string(),
+        };
+    }
+    trimmed.to_string()
 }
 
 fn map_winit_key(key: &Key, mods: Modifiers) -> Option<KeyInput> {
@@ -1433,27 +2068,233 @@ fn map_winit_key(key: &Key, mods: Modifiers) -> Option<KeyInput> {
     }
 }
 
-fn init_gpu(window: Arc<Window>, config: &AppConfig) -> Result<GpuState> {
-    let try_backend = |backends: wgpu::Backends| -> Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
-        let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(&window)));
-        desc.backends = backends;
-        let instance = wgpu::Instance::new(desc);
-        let surface = instance.create_surface(Arc::clone(&window))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))?;
-        Ok((surface, adapter))
-    };
+#[allow(clippy::too_many_arguments)]
+fn render_passes(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    surface_size: [u32; 2],
+    clear_color: wgpu::Color,
+    term_renderer: &TerminalRenderer,
+    egui_renderer: &EguiRenderer,
+    paint_jobs: &[egui::ClippedPrimitive],
+    screen_desc: &ScreenDescriptor,
+) {
+    {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("aeterm-term-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        term_renderer.render(&mut rpass);
+    }
 
-    // Prefer DX12 on Windows 11 so swapchains expose PreMultiplied alpha for real Mica/Acrylic.
-    let (surface, adapter) = try_backend(wgpu::Backends::DX12)
-        .or_else(|err| {
-            warn!(%err, "DX12 adapter unavailable, falling back to all wgpu backends");
-            try_backend(wgpu::Backends::all())
-        })?;
+    {
+        let mut rpass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aeterm-egui-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            })
+            .forget_lifetime();
+        rpass.set_scissor_rect(0, 0, surface_size[0], surface_size[1]);
+        egui_renderer.render(&mut rpass, paint_jobs, screen_desc);
+    }
+}
+
+/// Renders the current frame into an offscreen `COPY_SRC` texture and saves it as a PNG.
+fn render_and_dump_png(
+    gpu: &mut GpuState,
+    size: [u32; 2],
+    clear_color: wgpu::Color,
+    paint_jobs: &[egui::ClippedPrimitive],
+    screen_desc: &ScreenDescriptor,
+    path: &Path,
+) -> Result<()> {
+    let [w, h] = size;
+    let format = gpu.surface_config.format;
+    let offscreen = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("aeterm-dump-tex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let unpadded = w * 4;
+    let padded = unpadded.div_ceil(align) * align;
+    let buf_size = (padded * h) as u64;
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("aeterm-dump-buf"),
+        size: buf_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("aeterm-dump-encoder"),
+        });
+    gpu.egui_renderer
+        .update_buffers(&gpu.device, &gpu.queue, &mut encoder, paint_jobs, screen_desc);
+    render_passes(
+        &mut encoder,
+        &view,
+        size,
+        clear_color,
+        &gpu.term_renderer,
+        &gpu.egui_renderer,
+        paint_jobs,
+        screen_desc,
+    );
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &offscreen,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()??;
+
+    let mapped = slice.get_mapped_range()?;
+    let is_bgra = matches!(
+        format,
+        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
+    );
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for row in 0..h {
+        let src = &mapped[(row * padded) as usize..(row * padded + unpadded) as usize];
+        let dst = &mut rgba[(row * w * 4) as usize..((row + 1) * w * 4) as usize];
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            if is_bgra {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            } else {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+        }
+    }
+    drop(mapped);
+    staging.unmap();
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header()?;
+    writer.write_image_data(&rgba)?;
+    Ok(())
+}
+
+fn inject_demo_sample(term: &TerminalSession) {
+    let sample = concat!(
+        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m git status -sb\r\n",
+        "\x1b[32m## main...origin/main\x1b[0m\r\n",
+        " M crates/term-render/src/atlas.rs\r\n",
+        " M crates/app/src/ui.rs\r\n",
+        "\r\n",
+        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m cargo test --workspace --target x86_64-pc-windows-gnullvm\r\n",
+        "\x1b[32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] target(s) in 1.84s\r\n",
+        "     Running unittests src\\lib.rs (aeterm_core)\r\n",
+        "test result: \x1b[32mok\x1b[0m. 12 passed; 0 failed; finished in 0.14s\r\n",
+        "\r\n",
+        "┌──────────────────────────┬──────────────┬───────────┐\r\n",
+        "│ \x1b[1m组件 / Module\x1b[0m            │ \x1b[1m字体 / Font\x1b[0m  │ \x1b[1m状态\x1b[0m      │\r\n",
+        "├──────────────────────────┼──────────────┼───────────┤\r\n",
+        "│ aeterm-core              │ Cascadia Mono│ \x1b[32m● Ready\x1b[0m   │\r\n",
+        "│ aeterm-render (GPU)      │ 微软雅黑 UI  │ \x1b[32m● 120fps\x1b[0m  │\r\n",
+        "│ aeterm-agent-watch       │ codex / agy  │ \x1b[33m● Standby\x1b[0m │\r\n",
+        "└──────────────────────────┴──────────────┴───────────┘\r\n",
+        "\r\n",
+        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m echo \"Hello 世界! 0123456789 -> != ===\"\r\n",
+        "Hello 世界! 0123456789 -> != ===\r\n",
+        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m \x1b[33magy\x1b[0m "
+    );
+    term.advance(sample.as_bytes());
+}
+
+fn init_gpu(window: Arc<Window>, config: &AppConfig) -> Result<GpuState> {
+    let try_backend =
+        |backends: wgpu::Backends| -> Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
+            let mut desc =
+                wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Arc::clone(&window)));
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            let surface = instance.create_surface(Arc::clone(&window))?;
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))?;
+            Ok((surface, adapter))
+        };
+
+    let (surface, adapter) = try_backend(wgpu::Backends::DX12).or_else(|err| {
+        warn!(%err, "DX12 adapter unavailable, falling back to all wgpu backends");
+        try_backend(wgpu::Backends::all())
+    })?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("aeterm-device"),
         ..Default::default()
@@ -1494,10 +2335,11 @@ fn init_gpu(window: Arc<Window>, config: &AppConfig) -> Result<GpuState> {
 
     let scale = window.scale_factor() as f32;
     let term_renderer = TerminalRenderer::new(&device, format, config.font.clone(), scale);
+    let available_mono_fonts = term_renderer.available_mono_fonts();
 
     let egui_ctx = egui::Context::default();
     configure_egui_fonts(&egui_ctx);
-    apply_egui_theme(&egui_ctx);
+    apply_egui_theme(&egui_ctx, &config.appearance.theme);
     let egui_state = EguiWinitState::new(
         egui_ctx.clone(),
         egui::ViewportId::ROOT,
@@ -1508,7 +2350,7 @@ fn init_gpu(window: Arc<Window>, config: &AppConfig) -> Result<GpuState> {
     );
     let egui_renderer = EguiRenderer::new(&device, format, RendererOptions::default());
 
-    info!(?format, ?alpha_mode, scale, "Initialized GPU pipeline");
+    info!(?format, ?alpha_mode, scale, fonts = available_mono_fonts.len(), "Initialized GPU pipeline");
     Ok(GpuState {
         window,
         surface,
@@ -1519,5 +2361,6 @@ fn init_gpu(window: Arc<Window>, config: &AppConfig) -> Result<GpuState> {
         egui_ctx,
         egui_state,
         egui_renderer,
+        available_mono_fonts,
     })
 }
