@@ -1,5 +1,6 @@
 use crate::config::ThemeConfig;
 use crate::session::SessionId;
+use crate::snapshot::{sanitize_dir_path, SNAPSHOT_RESTORED_MARKER};
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -211,9 +212,9 @@ impl OscCwdScanner {
 fn parse_cwd_osc(raw: &[u8]) -> Option<PathBuf> {
     let s = std::str::from_utf8(raw).ok()?;
     if let Some(rest) = s.strip_prefix("9;9;") {
-        let trimmed = rest.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+        let cleaned = sanitize_dir_path(rest);
+        if !cleaned.as_os_str().is_empty() {
+            return Some(cleaned);
         }
     }
     if let Some(rest) = s.strip_prefix("7;file://") {
@@ -311,7 +312,7 @@ impl TerminalSession {
             buf.push_str(line);
             buf.push_str("\r\n");
         }
-        buf.push_str("\x1b[2m--- snapshot restored ---\x1b[0m\r\n");
+        buf.push_str(&format!("\x1b[2m{SNAPSHOT_RESTORED_MARKER}\x1b[0m\r\n"));
         self.advance(buf.as_bytes());
     }
 
@@ -480,7 +481,10 @@ impl TerminalSession {
                     s.push(ch);
                 }
             }
-            out.push(s.trim_end().to_string());
+            let trimmed = s.trim_end().to_string();
+            if trimmed.trim() != SNAPSHOT_RESTORED_MARKER {
+                out.push(trimmed);
+            }
         }
         while out.last().is_some_and(|l| l.is_empty()) {
             out.pop();
@@ -677,6 +681,15 @@ mod tests {
         assert_eq!(
             scanner.feed(b"\x1b]7;file://DESKTOP/C:/Users/demo%20user\x1b\\"),
             Some(PathBuf::from(r"C:\Users\demo user"))
+        );
+    }
+
+    #[test]
+    fn osc_cwd_scanner_strips_quotes_from_pwsh_osc_9_9() {
+        let mut scanner = OscCwdScanner::default();
+        assert_eq!(
+            scanner.feed(b"\x1b]9;9;\"D:\\zh_project\\aeterm\"\x07"),
+            Some(PathBuf::from(r"D:\zh_project\aeterm"))
         );
     }
 

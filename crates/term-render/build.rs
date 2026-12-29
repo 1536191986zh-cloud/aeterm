@@ -43,6 +43,7 @@ fn main() {
         "liboleaut32.a",
         "libuuid.a",
         "libcomctl32.a",
+        "libcomdlg32.a",
         "libwinmm.a",
         "libbcrypt.a",
     ];

@@ -1,5 +1,8 @@
 use crate::icons;
-use aeterm_core::{BackdropMode, CursorStyleConfig, Rect, ShellKind, ShellProfile, SplitDirection, ThemeConfig, Workspace};
+use aeterm_core::{
+    sanitize_dir_path, BackdropMode, CursorStyleConfig, Rect, ShellKind, ShellProfile,
+    SplitDirection, ThemeConfig, Workspace,
+};
 use egui::{
     Align, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Id,
     Key, Layout, Margin, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
@@ -13,6 +16,7 @@ const CAPTION_BTN_WIDTH: f32 = 46.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCmd {
+    NewWorkspace,
     NewTab,
     ClosePane,
     SplitRight,
@@ -38,7 +42,12 @@ pub enum PaletteCmd {
 pub enum UiAction {
     ToggleSidebar,
     SelectWorkspace(usize),
-    CreateWorkspace { name: String, root_dir: PathBuf },
+    BrowseWorkspaceDir,
+    CreateWorkspace {
+        name: String,
+        root_dir: PathBuf,
+        create_dir_if_missing: bool,
+    },
     RenameWorkspace { idx: usize, name: String },
     DeleteWorkspace(usize),
     OpenInExplorer(PathBuf),
@@ -159,8 +168,11 @@ impl FluentPalette {
 #[derive(Default)]
 pub struct UiState {
     pub show_new_workspace: bool,
+    pub new_ws_focus_pending: bool,
     pub new_ws_name: String,
+    pub new_ws_name_edited: bool,
     pub new_ws_dir: String,
+    pub new_ws_error: Option<String>,
     pub renaming_tab: Option<(usize, String)>,
     pub renaming_ws: Option<(usize, String)>,
     pub show_find: bool,
@@ -797,11 +809,15 @@ pub fn draw_chrome(
                             ui.painter().rect_filled(pr, CornerRadius::same(4), p.tab_hover_bg);
                         }
                         icons::draw_plus(ui.painter(), pr.center(), p.text_primary, 4.0);
-                        if presp.on_hover_text("New workspace").clicked() {
+                        if presp.on_hover_text("New workspace (Ctrl+Shift+N)").clicked() {
                             state.show_new_workspace = true;
-                            if state.new_ws_dir.is_empty() {
-                                state.new_ws_dir = input.active_cwd.to_string();
-                            }
+                            state.new_ws_focus_pending = true;
+                            state.new_ws_name.clear();
+                            state.new_ws_name_edited = false;
+                            state.new_ws_error = None;
+                            state.new_ws_dir = sanitize_dir_path(input.active_cwd)
+                                .to_string_lossy()
+                                .to_string();
                         }
                     });
                 });
@@ -1453,36 +1469,211 @@ pub fn draw_chrome(
             });
     }
 
-    // ─── New Workspace Modal ─────────────────────────────────────────────────
+    // ─── New Workspace Fluent Modal (`Ctrl+Shift+N`) ─────────────────────────
     if state.show_new_workspace {
-        egui::Window::new("New Workspace")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        let sanitized = sanitize_dir_path(&state.new_ws_dir);
+        let dir_empty = sanitized.as_os_str().is_empty();
+        let dir_exists = !dir_empty && sanitized.exists();
+        let dir_is_dir = dir_exists && sanitized.is_dir();
+
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            state.show_new_workspace = false;
+            state.new_ws_error = None;
+        }
+
+        egui::Area::new(Id::unique("new_workspace_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(&ctx, |ui| {
-                ui.label("Name");
-                ui.text_edit_singleline(&mut state.new_ws_name);
-                ui.add_space(6.0);
-                ui.label("Project Directory");
-                ui.text_edit_singleline(&mut state.new_ws_dir);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Create").clicked() {
-                        let name = state.new_ws_name.trim().to_string();
-                        let dir = PathBuf::from(state.new_ws_dir.trim());
-                        if !name.is_empty() {
-                            actions.push(UiAction::CreateWorkspace {
-                                name,
-                                root_dir: dir,
+                Frame::NONE
+                    .fill(p.overlay_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(18, 16))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(430.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("New Workspace")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (cr, cresp) =
+                                    ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                if cresp.hovered() {
+                                    ui.painter().rect_filled(
+                                        cr,
+                                        CornerRadius::same(4),
+                                        p.tab_hover_bg,
+                                    );
+                                }
+                                icons::draw_close(ui.painter(), cr.center(), p.text_muted, 4.0);
+                                if cresp.clicked() {
+                                    state.show_new_workspace = false;
+                                    state.new_ws_error = None;
+                                }
                             });
-                            state.new_ws_name.clear();
-                            state.show_new_workspace = false;
+                        });
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Project Directory")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        let mut submitted_by_enter = false;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let dir_te = ui.add(
+                                egui::TextEdit::singleline(&mut state.new_ws_dir)
+                                    .hint_text(r"D:\path\to\project")
+                                    .desired_width(332.0)
+                                    .margin(Margin::symmetric(9, 6)),
+                            );
+                            if state.new_ws_focus_pending {
+                                dir_te.request_focus();
+                                state.new_ws_focus_pending = false;
+                            }
+                            if dir_te.changed() {
+                                state.new_ws_error = None;
+                            }
+                            if dir_te.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                submitted_by_enter = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Browse…").size(12.5))
+                                        .min_size(Vec2::new(82.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::BrowseWorkspaceDir);
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        let err_col = Color32::from_rgb(235, 108, 108);
+                        if let Some(ref err) = state.new_ws_error {
+                            ui.label(RichText::new(err).size(11.5).color(err_col));
+                        } else if dir_empty {
+                            ui.label(
+                                RichText::new("Enter a folder path or click Browse…")
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        } else if dir_is_dir {
+                            ui.label(
+                                RichText::new("Directory found")
+                                    .size(11.5)
+                                    .color(p.toast_fg),
+                            );
+                        } else if dir_exists {
+                            ui.label(
+                                RichText::new("Path is a file, not a directory")
+                                    .size(11.5)
+                                    .color(err_col),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Directory does not exist")
+                                    .size(11.5)
+                                    .color(err_col),
+                            );
                         }
-                    }
-                    if ui.button("Cancel").clicked() {
-                        state.show_new_workspace = false;
-                    }
-                });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Workspace Name")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        let name_te = ui.add(
+                            egui::TextEdit::singleline(&mut state.new_ws_name)
+                                .hint_text("Auto-filled from folder name")
+                                .desired_width(422.0)
+                                .margin(Margin::symmetric(9, 6)),
+                        );
+                        if name_te.changed() {
+                            state.new_ws_name_edited = !state.new_ws_name.trim().is_empty();
+                        }
+                        if name_te.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            submitted_by_enter = true;
+                        }
+
+                        if submitted_by_enter && dir_is_dir {
+                            actions.push(UiAction::CreateWorkspace {
+                                name: state.new_ws_name.trim().to_string(),
+                                root_dir: sanitized.clone(),
+                                create_dir_if_missing: false,
+                            });
+                        }
+
+                        ui.add_space(14.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if !dir_empty && dir_is_dir {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Create").color(Color32::WHITE),
+                                        )
+                                        .fill(p.accent)
+                                        .min_size(Vec2::new(84.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::CreateWorkspace {
+                                        name: state.new_ws_name.trim().to_string(),
+                                        root_dir: sanitized.clone(),
+                                        create_dir_if_missing: false,
+                                    });
+                                }
+                            } else if !dir_empty && !dir_exists {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Create Folder & Add")
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(p.accent)
+                                        .min_size(Vec2::new(146.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::CreateWorkspace {
+                                        name: state.new_ws_name.trim().to_string(),
+                                        root_dir: sanitized.clone(),
+                                        create_dir_if_missing: true,
+                                    });
+                                }
+                            } else {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("Create").min_size(Vec2::new(84.0, 30.0)),
+                                );
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new("Cancel").min_size(Vec2::new(76.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                state.show_new_workspace = false;
+                                state.new_ws_error = None;
+                            }
+                        });
+                    });
             });
     }
 
@@ -1522,9 +1713,9 @@ pub fn draw_chrome(
             central.width(),
             central.height(),
         ),
-        egui_wants_keyboard: ctx.egui_wants_keyboard_input() || state.show_palette,
+        egui_wants_keyboard: ctx.egui_wants_keyboard_input() || state.any_modal_open(),
         egui_wants_pointer: ctx.egui_wants_pointer_input()
-            || state.show_palette
+            || state.any_modal_open()
             || state.context_menu_pos.is_some(),
     }
 }
@@ -1562,6 +1753,7 @@ struct PaletteItem {
 
 fn all_palette_items() -> Vec<PaletteItem> {
     vec![
+        PaletteItem { category: "Workspace", label: "New Workspace", shortcut: "Ctrl+Shift+N", cmd: PaletteCmd::NewWorkspace },
         PaletteItem { category: "Tab", label: "New Tab", shortcut: "Ctrl+Shift+T", cmd: PaletteCmd::NewTab },
         PaletteItem { category: "Pane", label: "Split Right", shortcut: "Alt+Shift+D", cmd: PaletteCmd::SplitRight },
         PaletteItem { category: "Pane", label: "Split Down", shortcut: "Alt+Shift+-", cmd: PaletteCmd::SplitDown },

@@ -6,12 +6,13 @@ use crate::ui::{
 use crate::win11::apply_win11_backdrop;
 use aeterm_core::snapshot::SingleWorkspaceSnapshot;
 use aeterm_core::{
-    default_shell, discover_shells, encode_key, encode_mouse_sgr, encode_paste, load_snapshot,
-    save_snapshot, AppConfig, ConfigManager, CursorShapeSnapshot, CursorStyleConfig, DividerHit,
-    KeyInput, LocalConPtyProvider, Modifiers, NavDirection, PaneId, PaneSnapshot, Rect,
-    SearchMatch, SessionConfig, SessionEvent, SessionEventCallback, SessionId, SessionProvider,
-    ShellKind, ShellProfile, SplitDirection, SplitNode, SplitNodeSnapshot, Tab, TabSnapshot,
-    TerminalSession, ThemeConfig, Workspace, WorkspaceSnapshot,
+    default_shell, discover_shells, encode_key, encode_mouse_sgr, encode_paste,
+    infer_workspace_name, load_snapshot, sanitize_dir_path, save_snapshot, AppConfig,
+    ConfigManager, CursorShapeSnapshot, CursorStyleConfig, DividerHit, KeyInput,
+    LocalConPtyProvider, Modifiers, NavDirection, PaneId, PaneSnapshot, Rect, SearchMatch,
+    SessionConfig, SessionEvent, SessionEventCallback, SessionId, SessionProvider, ShellKind,
+    ShellProfile, SplitDirection, SplitNode, SplitNodeSnapshot, Tab, TabSnapshot, TerminalSession,
+    ThemeConfig, Workspace, WorkspaceSnapshot,
 };
 use aeterm_render::{PaneRenderInput, TerminalRenderer};
 use alacritty_terminal::selection::SelectionType;
@@ -52,6 +53,7 @@ pub enum AppEvent {
     PtyExited(SessionId, Option<i32>),
     PtyWakeup,
     ConfigReloaded(Box<AppConfig>),
+    FolderPicked(Option<PathBuf>),
 }
 
 struct PaneRuntime {
@@ -163,6 +165,14 @@ impl AetermApp {
                 }
                 "settings" => {
                     ui_state.show_settings = true;
+                }
+                "new-workspace" => {
+                    ui_state.show_new_workspace = true;
+                    ui_state.new_ws_focus_pending = true;
+                    ui_state.new_ws_dir = std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .to_string_lossy()
+                        .to_string();
                 }
                 _ => {}
             }
@@ -630,8 +640,29 @@ impl AetermApp {
         self.ui_state.show_zoom_hud(clamped, self.base_font_size);
     }
 
+    fn open_new_workspace_modal(&mut self) {
+        let cwd = self
+            .active_pane_id()
+            .and_then(|pid| self.panes.get(&pid))
+            .map(|rt| sanitize_dir_path(&rt.terminal.cwd().to_string_lossy()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                self.workspaces
+                    .get(self.active_workspace)
+                    .map(|w| w.root_dir.clone())
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.ui_state.show_new_workspace = true;
+        self.ui_state.new_ws_focus_pending = true;
+        self.ui_state.new_ws_name.clear();
+        self.ui_state.new_ws_name_edited = false;
+        self.ui_state.new_ws_error = None;
+        self.ui_state.new_ws_dir = cwd.to_string_lossy().to_string();
+    }
+
     fn execute_palette_cmd(&mut self, cmd: PaletteCmd) {
         match cmd {
+            PaletteCmd::NewWorkspace => self.open_new_workspace_modal(),
             PaletteCmd::NewTab => self.new_tab(None),
             PaletteCmd::ClosePane => {
                 if let Some(pid) = self.active_pane_id() {
@@ -687,6 +718,9 @@ impl AetermApp {
     }
 
     fn handle_ui_actions(&mut self, actions: Vec<UiAction>, event_loop: &ActiveEventLoop) {
+        if actions.is_empty() {
+            return;
+        }
         for action in actions {
             match action {
                 UiAction::ToggleSidebar => {
@@ -697,22 +731,80 @@ impl AetermApp {
                         self.active_workspace = idx;
                     }
                 }
-                UiAction::CreateWorkspace { name, root_dir } => {
-                    let cwd = if root_dir.exists() {
-                        root_dir
-                    } else {
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                UiAction::BrowseWorkspaceDir => {
+                    let start = sanitize_dir_path(&self.ui_state.new_ws_dir);
+                    let proxy = self.proxy.clone();
+                    std::thread::Builder::new()
+                        .name("aeterm-folder-picker".into())
+                        .spawn(move || {
+                            let mut dlg = rfd::FileDialog::new()
+                                .set_title("Select Workspace Directory");
+                            if start.is_dir() {
+                                dlg = dlg.set_directory(&start);
+                            }
+                            let picked = dlg.pick_folder();
+                            let _ = proxy.send_event(AppEvent::FolderPicked(picked));
+                        })
+                        .ok();
+                }
+                UiAction::CreateWorkspace {
+                    name,
+                    root_dir,
+                    create_dir_if_missing,
+                } => {
+                    let cleaned = sanitize_dir_path(&root_dir.to_string_lossy());
+                    if cleaned.as_os_str().is_empty() {
+                        self.ui_state.new_ws_error =
+                            Some("Please enter a directory path".into());
+                        continue;
+                    }
+                    if !cleaned.exists() {
+                        if create_dir_if_missing {
+                            if let Err(err) = std::fs::create_dir_all(&cleaned) {
+                                self.ui_state.new_ws_error =
+                                    Some(format!("Failed to create folder: {err}"));
+                                continue;
+                            }
+                        } else {
+                            self.ui_state.new_ws_error =
+                                Some("Directory does not exist".into());
+                            continue;
+                        }
+                    }
+                    if !cleaned.is_dir() {
+                        self.ui_state.new_ws_error =
+                            Some("Path is a file, not a directory".into());
+                        continue;
+                    }
+
+                    let final_name = {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            infer_workspace_name(&cleaned)
+                        } else {
+                            trimmed.to_string()
+                        }
                     };
                     let shell =
                         default_shell(&self.shells, self.config.general.default_shell.as_deref());
-                    let pane = self.spawn_pane(shell.clone(), cwd.clone(), &[], 100, 30);
+                    let pane = self.spawn_pane(shell.clone(), cleaned.clone(), &[], 100, 30);
                     let tab = Tab::new(shell.name, pane);
-                    self.workspaces.push(Workspace::new(name, cwd, tab));
+                    self.workspaces
+                        .push(Workspace::new(final_name.clone(), cleaned, tab));
                     self.active_workspace = self.workspaces.len() - 1;
+                    self.ui_state.show_new_workspace = false;
+                    self.ui_state.new_ws_name.clear();
+                    self.ui_state.new_ws_name_edited = false;
+                    self.ui_state.new_ws_dir.clear();
+                    self.ui_state.new_ws_error = None;
+                    self.ui_state
+                        .set_toast(format!("Workspace created: {final_name}"));
+                    self.save_current_snapshot();
                 }
                 UiAction::RenameWorkspace { idx, name } => {
                     if let Some(ws) = self.workspaces.get_mut(idx) {
                         ws.name = name;
+                        self.save_current_snapshot();
                     }
                 }
                 UiAction::DeleteWorkspace(idx) => {
@@ -725,6 +817,7 @@ impl AetermApp {
                         }
                         self.active_workspace =
                             self.active_workspace.min(self.workspaces.len() - 1);
+                        self.save_current_snapshot();
                     }
                 }
                 UiAction::OpenInExplorer(dir) => {
@@ -834,6 +927,9 @@ impl AetermApp {
                 }
             }
         }
+        if let Some(gpu) = &self.gpu {
+            gpu.window.request_redraw();
+        }
     }
 
     fn handle_shortcut(&mut self, key: &Key) -> bool {
@@ -849,9 +945,18 @@ impl AetermApp {
             return true;
         }
 
+        // Do not steal typing shortcuts while a modal dialog or inline rename is active.
+        if self.ui_state.any_modal_open() {
+            return false;
+        }
+
         if ctrl && shift {
             if let Key::Character(c) = key {
                 match c.to_ascii_lowercase().as_str() {
+                    "n" => {
+                        self.open_new_workspace_modal();
+                        return true;
+                    }
                     "t" => {
                         self.new_tab(None);
                         return true;
@@ -1624,6 +1729,17 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 }
                 self.ui_state.set_toast("Config reloaded");
             }
+            AppEvent::FolderPicked(Some(path)) => {
+                self.ui_state.new_ws_dir = path.to_string_lossy().to_string();
+                self.ui_state.new_ws_error = None;
+                if !self.ui_state.new_ws_name_edited || self.ui_state.new_ws_name.trim().is_empty() {
+                    self.ui_state.new_ws_name = infer_workspace_name(&path);
+                }
+                if let Some(g) = &self.gpu {
+                    g.window.request_redraw();
+                }
+            }
+            AppEvent::FolderPicked(None) => {}
         }
     }
 
@@ -1663,7 +1779,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             }
             (
                 resp.consumed,
-                gpu.egui_ctx.egui_wants_keyboard_input() || self.ui_state.show_palette,
+                gpu.egui_ctx.egui_wants_keyboard_input() || self.ui_state.any_modal_open(),
             )
         } else {
             (false, false)

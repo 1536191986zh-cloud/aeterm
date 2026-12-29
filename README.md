@@ -51,6 +51,7 @@ cargo run -p aeterm --target x86_64-pc-windows-gnullvm -- --smoke-test
 
 | 快捷键 | 功能 |
 | --- | --- |
+| `Ctrl+Shift+N` | 新建工作区（支持原生目录选择） |
 | `Ctrl+Shift+T` | 新建标签页 |
 | `Ctrl+Shift+W` | 关闭当前窗格 |
 | `Ctrl+1..9` / `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换标签页 |

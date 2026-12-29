@@ -21,7 +21,8 @@ pub use session::{
 };
 pub use shell::{default_shell, discover_shells, ShellKind, ShellProfile};
 pub use snapshot::{
-    load_snapshot, save_snapshot, PaneSnapshot, SplitNodeSnapshot, TabSnapshot, WorkspaceSnapshot,
+    infer_workspace_name, load_snapshot, sanitize_dir_path, save_snapshot, PaneSnapshot,
+    SplitNodeSnapshot, TabSnapshot, WorkspaceSnapshot, SNAPSHOT_RESTORED_MARKER,
 };
 pub use terminal::{
     CellFlags, CursorShapeSnapshot, CursorSnapshot, RenderCell, RenderSnapshot, SearchMatch,
