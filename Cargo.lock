@@ -41,7 +41,7 @@ checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "aeterm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aeterm-agent-watch",
  "aeterm-core",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "aeterm-agent-watch"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "regex",
  "serde",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "aeterm-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "aeterm-render"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aeterm-core",
  "bytemuck",
