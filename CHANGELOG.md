@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.5] - 2026-12-30
+
+### Fixed
+- Fixed truncated fractional touchpad and smooth wheel scrolling by adding a sub-line scroll remainder accumulator (`PixelDelta` scaled by cell height) with instant reset on direction reversal.
+- Fixed wheel scrolling inside TUI and Agent CLI apps (`agy`, `codex`, `less`, etc.): enabled mouse-mode routing for `MOUSE_REPORT_CLICK` (1000), `MOUSE_DRAG` (1002), and `MOUSE_MOTION` (1003), reported actual hovered cell coordinates instead of `(0, 0)`, added SGR 1006 / UTF-8 1005 / legacy X10 encoding, and added `Alternate Scroll` (`ALT_SCREEN | ALTERNATE_SCROLL`) mapping to `ArrowUp` / `ArrowDown` respecting `APP_CURSOR`.
+- Fixed right-edge overlay scrollbar conflict with the borderless window resize handle by shifting the scrollbar inward, scaling geometry by DPI, and prioritizing scrollbar grab on left-click before window edge resize.
+
+### Added
+- Added `Shift+Wheel` bypass to scroll local scrollback even when TUI mouse reporting or Alternate Screen is active (matching `Shift+Drag` selection).
+- Added `Shift+PageUp`, `Shift+PageDown`, `Shift+Home`, and `Shift+End` local scrollback navigation shortcuts (plus `scroll_to_top()`).
+- Added optional `wheel_scroll_lines` setting in `config.toml` (default `3`, backward-compatible).
+- Documented `Scrollback` and `Alternate Screen` terminology in `GLOSSARY.md`.
+
+### Improved
+- Upgraded overlay scrollbar UX with higher resting visibility when history exists, active/hover width and opacity transitions, relative thumb dragging without jump, and click-to-jump continuous track dragging.
+
+## [1.0.4] - 2026-12-30
+
+### Added
+- Live authoritative Agent Session Title sync for both Antigravity (`agy`) and Codex via zero-dependency, mtime-cached local metadata readers (`annotations/<id>.pbtxt` and `session_index.jsonl`), with safe single-pane CWD fallback when Hooks are not installed.
+- Codex lifecycle Hook support (`--codex-hook` headless CLI entrypoint, UTF-8 BOM tolerance, PowerShell-safe command formatting, and event mapping for `SessionStart`, `UserPromptSubmit`, `PermissionRequest`, and `Stop`) alongside `agy`.
+- Upgraded Settings → Behavior into **Agent Session Integrations**, managing `Antigravity (agy)` and `Codex` Hooks independently with safe merge install/uninstall (preserving unrelated hooks) and outdated `aeterm.exe` path detection (`Update Path`).
+- Added full-title hover tooltips on sidebar terminal cards and topbar tabs.
+- Added `GLOSSARY.md` and `docs/adr/0001-agent-session-title-binding.md`.
+
+### Improved
+- Disabled manual tab renaming while an Agent Session is active so the tab title stays driven by the Agent Session Title across sidebar, topbar, and switcher; any prior shell Custom Title is preserved underneath and restored when exiting back to the shell.
+- Prevented stale dead Agent Session titles from being persisted across restarts in `snapshot.json`, and stopped `suggested_title()` from shadowing live OSC titles before a session or prompt title exists.
+
 ## [1.0.3] - 2026-12-30
 
 ### Fixed
