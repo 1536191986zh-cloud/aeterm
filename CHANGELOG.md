@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-30
+
+### Fixed
+- Coordinated Windows IME ownership between the terminal and egui text inputs (Find, Command Palette, New Workspace, inline rename) so `egui-winit` no longer disables IME when focus returns to the terminal.
+- Filtered synthetic key presses and `VK_PROCESSKEY` (`NamedKey::Process`), blocked terminal shortcuts and PTY key leaks during active IME composition, auto-cleared selection and scrolled to bottom on preedit/commit, and cancelled composition on tab/workspace switch or window blur.
+
+### Improved
+- Debounced Win32 `set_ime_cursor_area` calls and expanded the cursor area width to cover active preedit columns.
+- Enhanced inline preedit rendering with accurate East Asian / CJK display widths, caret and active-clause highlight (`cursor_range`), right-edge auto-wrap with viewport clamping, hidden underlying terminal cursor while composing, and visibility even in TUI apps that hide the hardware cursor.
+
 ## [1.0.0] - 2026-12-30
 
 ### Added
