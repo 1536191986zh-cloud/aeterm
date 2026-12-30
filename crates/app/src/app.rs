@@ -236,7 +236,7 @@ impl AetermApp {
         if !self.workspaces.is_empty() {
             return;
         }
-        if !self.opts.smoke_test && self.config.general.restore_snapshot {
+        if !self.opts.smoke_test && !self.opts.demo_sample && self.config.general.restore_snapshot {
             if let Some(snap) = load_snapshot(&self.config_manager.snapshot_path()) {
                 self.restore_from_snapshot(snap);
                 if !self.workspaces.is_empty() {
@@ -244,11 +244,16 @@ impl AetermApp {
                 }
             }
         }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let name = cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Workspace".into());
+        let (cwd, name) = if self.opts.demo_sample {
+            (PathBuf::from(r"C:\Projects\aeterm"), "aeterm".to_string())
+        } else {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let name = cwd
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Workspace".into());
+            (cwd, name)
+        };
         let shell = default_shell(&self.shells, self.config.general.default_shell.as_deref());
         let pane_id = self.spawn_pane(shell.clone(), cwd.clone(), &[], 120, 32);
         if self.opts.demo_sample {
@@ -1486,7 +1491,11 @@ impl AetermApp {
                 )
             })
             .unwrap_or_else(|| (ShellKind::Cmd, String::new(), 0));
-        let config_path_str = self.config_manager.config_path.to_string_lossy().to_string();
+        let config_path_str = if self.opts.demo_sample {
+            r"%APPDATA%\aeterm\config.toml".to_string()
+        } else {
+            self.config_manager.config_path.to_string_lossy().to_string()
+        };
 
         let tab_meta: Vec<(ShellKind, bool)> = self
             .workspaces
@@ -2758,12 +2767,12 @@ fn render_and_dump_png(
 
 fn inject_demo_sample(term: &TerminalSession) {
     let sample = concat!(
-        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m git status -sb\r\n",
+        "\x1b[38;5;110mPS C:\\Projects\\aeterm>\x1b[0m git status -sb\r\n",
         "\x1b[32m## main...origin/main\x1b[0m\r\n",
         " M crates/term-render/src/atlas.rs\r\n",
         " M crates/app/src/ui.rs\r\n",
         "\r\n",
-        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m cargo test --workspace --target x86_64-pc-windows-gnullvm\r\n",
+        "\x1b[38;5;110mPS C:\\Projects\\aeterm>\x1b[0m cargo test --workspace --target x86_64-pc-windows-gnullvm\r\n",
         "\x1b[32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] target(s) in 1.84s\r\n",
         "     Running unittests src\\lib.rs (aeterm_core)\r\n",
         "test result: \x1b[32mok\x1b[0m. 12 passed; 0 failed; finished in 0.14s\r\n",
@@ -2776,9 +2785,9 @@ fn inject_demo_sample(term: &TerminalSession) {
         "│ aeterm-agent-watch       │ codex / agy  │ \x1b[33m● Standby\x1b[0m │\r\n",
         "└──────────────────────────┴──────────────┴───────────┘\r\n",
         "\r\n",
-        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m echo \"Hello 世界! 0123456789 -> != ===\"\r\n",
+        "\x1b[38;5;110mPS C:\\Projects\\aeterm>\x1b[0m echo \"Hello 世界! 0123456789 -> != ===\"\r\n",
         "Hello 世界! 0123456789 -> != ===\r\n",
-        "\x1b[38;5;110mPS D:\\zh_project\\aeterm>\x1b[0m \x1b[33magy\x1b[0m "
+        "\x1b[38;5;110mPS C:\\Projects\\aeterm>\x1b[0m \x1b[33magy\x1b[0m "
     );
     term.advance(sample.as_bytes());
 }

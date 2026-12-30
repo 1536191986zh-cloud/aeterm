@@ -230,7 +230,7 @@ mod tests {
             workspaces: vec![SingleWorkspaceSnapshot {
                 id: WorkspaceId::new(),
                 name: "aeterm".into(),
-                root_dir: PathBuf::from(r"D:\zh_project\aeterm"),
+                root_dir: PathBuf::from(r"C:\Projects\aeterm"),
                 active_tab: 0,
                 tabs: vec![TabSnapshot {
                     id: TabId::new(),
@@ -239,7 +239,7 @@ mod tests {
                     pane: PaneSnapshot {
                         id: pane_id,
                         shell_id: "pwsh".into(),
-                        cwd: PathBuf::from(r"D:\zh_project\aeterm"),
+                        cwd: PathBuf::from(r"C:\Projects\aeterm"),
                         title: "pwsh".into(),
                         scrollback_tail: vec!["hello".into()],
                     },
@@ -262,8 +262,8 @@ mod tests {
     #[test]
     fn sanitize_dir_path_strips_quotes_and_spaces() {
         assert_eq!(
-            sanitize_dir_path(r#"  "D:\zh_project\aeterm"  "#),
-            PathBuf::from(r"D:\zh_project\aeterm")
+            sanitize_dir_path(r#"  "C:\Projects\aeterm"  "#),
+            PathBuf::from(r"C:\Projects\aeterm")
         );
         assert_eq!(
             sanitize_dir_path(r#"'C:\Work\demo'"#),
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn infer_workspace_name_handles_normal_and_drive_root() {
-        assert_eq!(infer_workspace_name(Path::new(r"D:\zh_project\aeterm")), "aeterm");
+        assert_eq!(infer_workspace_name(Path::new(r"C:\Projects\aeterm")), "aeterm");
         assert_eq!(infer_workspace_name(Path::new(r"D:\")), "D");
     }
 
@@ -297,7 +297,7 @@ mod tests {
             "workspaces": [{
                 "id": ws_id,
                 "name": "demo",
-                "root_dir": "\"D:\\zh_project\\aeterm\"",
+                "root_dir": "\"C:\\Projects\\aeterm\"",
                 "active_tab": 0,
                 "tabs": [{
                     "id": tab_id,
@@ -310,7 +310,7 @@ mod tests {
                                 "Leaf": {
                                     "id": p1,
                                     "shell_id": "pwsh",
-                                    "cwd": "\"D:\\zh_project\\aeterm\"",
+                                    "cwd": "\"C:\\Projects\\aeterm\"",
                                     "title": "left",
                                     "scrollback_tail": ["line1", SNAPSHOT_RESTORED_MARKER, "line2"]
                                 }
@@ -319,7 +319,7 @@ mod tests {
                                 "Leaf": {
                                     "id": p2,
                                     "shell_id": "cmd",
-                                    "cwd": "D:\\zh_project\\aeterm",
+                                    "cwd": "C:\\Projects\\aeterm",
                                     "title": "right",
                                     "scrollback_tail": ["cmd-line"]
                                 }
@@ -336,12 +336,12 @@ mod tests {
         let loaded = load_snapshot(&path).expect("load migrated snapshot");
         assert_eq!(loaded.version, 2);
         let ws = &loaded.workspaces[0];
-        assert_eq!(ws.root_dir, PathBuf::from(r"D:\zh_project\aeterm"));
+        assert_eq!(ws.root_dir, PathBuf::from(r"C:\Projects\aeterm"));
         assert_eq!(ws.tabs.len(), 2);
         assert_eq!(ws.active_tab, 1);
         assert_eq!(ws.tabs[0].id.0, tab_id);
         assert_eq!(ws.tabs[0].title, "pwsh");
-        assert_eq!(ws.tabs[0].pane.cwd, PathBuf::from(r"D:\zh_project\aeterm"));
+        assert_eq!(ws.tabs[0].pane.cwd, PathBuf::from(r"C:\Projects\aeterm"));
         assert_eq!(ws.tabs[0].pane.scrollback_tail, vec!["line1", "line2"]);
         assert_eq!(ws.tabs[1].title, "right");
         assert_eq!(ws.tabs[1].pane.id.0, p2);

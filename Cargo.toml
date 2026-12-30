@@ -11,7 +11,12 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+description = "A lightweight GPU-accelerated native terminal for Windows 11"
+homepage = "https://github.com/1536191986zh-cloud/aeterm"
 repository = "https://github.com/1536191986zh-cloud/aeterm"
+readme = "README.md"
+keywords = ["terminal", "gpu", "windows", "conpty", "rust"]
+categories = ["command-line-utilities"]
 
 [workspace.dependencies]
 alacritty_terminal = "0.26.0"

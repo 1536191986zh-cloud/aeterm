@@ -212,8 +212,8 @@ mod tests {
     #[test]
     fn parses_osc_signals() {
         assert_eq!(
-            parse_osc_sequence(r"9;9;D:\zh_project\aeterm"),
-            Some(OscSignal::Cwd(r"D:\zh_project\aeterm".into()))
+            parse_osc_sequence(r"9;9;C:\Projects\aeterm"),
+            Some(OscSignal::Cwd(r"C:\Projects\aeterm".into()))
         );
         assert_eq!(
             parse_osc_sequence("9;Approval required"),

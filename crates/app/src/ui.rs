@@ -3636,6 +3636,7 @@ fn linear_segmented<T: Copy + PartialEq>(
     picked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_tab_context_menu(
     ui: &mut Ui,
     idx: usize,
@@ -3833,7 +3834,7 @@ mod tests {
                     maximized: false,
                     active_shell_kind: ShellKind::Pwsh,
                     tab_meta: &tab_meta,
-                    active_cwd: r"D:\zh_project\aeterm",
+                    active_cwd: r"C:\Projects\aeterm",
                     active_display_offset: 0,
                     config_path: r"C:\Users\demo\config.toml",
                     theme,
@@ -3864,7 +3865,7 @@ mod tests {
         let theme = ThemeConfig::obsidian();
         let workspaces = vec![Workspace::new(
             "aeterm",
-            PathBuf::from(r"D:\zh_project\aeterm"),
+            PathBuf::from(r"C:\Projects\aeterm"),
             Tab::new("pwsh", PaneId::new()),
         )];
 
@@ -3928,7 +3929,7 @@ mod tests {
         let theme = ThemeConfig::obsidian();
         let mut ws = Workspace::new(
             "aeterm",
-            PathBuf::from(r"D:\zh_project\aeterm"),
+            PathBuf::from(r"C:\Projects\aeterm"),
             Tab::new("pwsh-0", PaneId::new()),
         );
         for i in 1..15 {

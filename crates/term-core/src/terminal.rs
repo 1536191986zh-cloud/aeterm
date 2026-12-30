@@ -798,8 +798,8 @@ mod tests {
     fn osc_cwd_scanner_parses_9_9_and_7() {
         let mut scanner = OscCwdScanner::default();
         assert_eq!(
-            scanner.feed(b"\x1b]9;9;D:\\zh_project\\aeterm\x07"),
-            Some(PathBuf::from(r"D:\zh_project\aeterm"))
+            scanner.feed(b"\x1b]9;9;C:\\Projects\\aeterm\x07"),
+            Some(PathBuf::from(r"C:\Projects\aeterm"))
         );
         assert_eq!(
             scanner.feed(b"\x1b]7;file://DESKTOP/C:/Users/demo%20user\x1b\\"),
@@ -811,8 +811,8 @@ mod tests {
     fn osc_cwd_scanner_strips_quotes_from_pwsh_osc_9_9() {
         let mut scanner = OscCwdScanner::default();
         assert_eq!(
-            scanner.feed(b"\x1b]9;9;\"D:\\zh_project\\aeterm\"\x07"),
-            Some(PathBuf::from(r"D:\zh_project\aeterm"))
+            scanner.feed(b"\x1b]9;9;\"C:\\Projects\\aeterm\"\x07"),
+            Some(PathBuf::from(r"C:\Projects\aeterm"))
         );
     }
 

@@ -1,6 +1,10 @@
 /target
 *.pdb
 *.log
+*.tmp
 .DS_Store
 aeterm.toml
 state/
+.openidea/
+.idea/
+.vscode/
