@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1B2036"/>
+      <stop offset="48%" stop-color="#10121D"/>
+      <stop offset="100%" stop-color="#080A10"/>
+    </linearGradient>
+    <radialGradient id="glowIndigo" cx="35%" cy="38%" r="54%">
+      <stop offset="0%" stop-color="#6E7BF2" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#6E7BF2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="76%" cy="60%" r="44%">
+      <stop offset="0%" stop-color="#4CC2FF" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#4CC2FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A9B4FF" stop-opacity="0.58"/>
+      <stop offset="48%" stop-color="#6E7BF2" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#4CC2FF" stop-opacity="0.44"/>
+    </linearGradient>
+    <linearGradient id="aGrad" x1="20%" y1="10%" x2="80%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#E3E9FF"/>
+      <stop offset="100%" stop-color="#C0CCFF"/>
+    </linearGradient>
+    <linearGradient id="barGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8B98FF"/>
+      <stop offset="100%" stop-color="#58A8FF"/>
+    </linearGradient>
+    <linearGradient id="promptGrad" x1="10%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8B97FF"/>
+      <stop offset="48%" stop-color="#648DFF"/>
+      <stop offset="100%" stop-color="#4CC2FF"/>
+    </linearGradient>
+    <linearGradient id="cursorGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#46B8FF"/>
+      <stop offset="100%" stop-color="#8AE7FF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian Squircle Container -->
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#bg)"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#glowIndigo)"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#glowCyan)"/>
+  <rect x="11.5" y="11.5" width="233" height="233" rx="52.5" fill="none" stroke="url(#borderGrad)" stroke-width="3"/>
+
+  <!-- Geometric A (open inner counter with clean recessed electric crossbar) -->
+  <path d="M81 68 H107 L147 188 H120 L94 104 L68 188 H41 Z"
+        fill="url(#aGrad)"/>
+  <polygon points="75.5,142 112.5,142 118,160 70,160"
+           fill="url(#barGrad)"/>
+
+  <!-- Electric Chevron '>' -->
+  <path d="M148 76 H178 L217 118 L178 160 H148 L186 118 Z"
+        fill="url(#promptGrad)"/>
+
+  <!-- Sleek Geometric Terminal Cursor Bar '_' -->
+  <rect x="157" y="173" width="58" height="15" rx="4" fill="url(#cursorGrad)"/>
+</svg>

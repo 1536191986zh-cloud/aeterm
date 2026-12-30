@@ -36,7 +36,10 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::window::{CursorIcon, Icon, ResizeDirection, Window, WindowAttributes, WindowId};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/aeterm-icon.png");
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(420);
@@ -552,6 +555,25 @@ impl AetermApp {
                 self.ime.clear();
             }
         }
+    }
+
+    fn egui_wants_keyboard_now(&self) -> bool {
+        let text_edit_focused = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.egui_ctx.text_edit_focused());
+        let any_popup_open = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| egui::Popup::is_any_open(&g.egui_ctx));
+        egui_needs_keyboard_focus(
+            self.ui_state.any_modal_open(),
+            self.ui_state.tab_switcher.is_some(),
+            self.ui_state.context_menu_pos.is_some(),
+            self.ui_state.find_focus_pending,
+            text_edit_focused,
+            any_popup_open,
+        )
     }
 
     fn clear_active_pane_attention(&mut self) {
@@ -2245,10 +2267,13 @@ impl ApplicationHandler<AppEvent> for AetermApp {
         if self.gpu.is_some() {
             return;
         }
+        let app_icon = load_app_icon();
         let attrs = WindowAttributes::default()
             .with_title("aeterm")
             .with_decorations(false)
             .with_transparent(true)
+            .with_window_icon(app_icon.clone())
+            .with_taskbar_icon(app_icon)
             .with_inner_size(LogicalSize::new(1280.0, 780.0))
             .with_min_inner_size(LogicalSize::new(560.0, 360.0));
         let window = Arc::new(
@@ -2551,11 +2576,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     }
                 }
 
-                let egui_wants_kb_now = self
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| g.egui_ctx.egui_wants_keyboard_input())
-                    || self.ui_state.any_modal_open();
+                let egui_wants_kb_now = self.egui_wants_keyboard_now();
                 let is_ime_key = matches!(key_ev.logical_key, Key::Named(NamedKey::Process))
                     || (!egui_wants_kb_now && self.ime.is_composing());
                 if !is_ime_key
@@ -2570,15 +2591,23 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             }
         }
 
-        let (egui_consumed, egui_wants_kb) = if let Some(gpu) = self.gpu.as_mut() {
-            let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-            if resp.repaint {
-                gpu.window.request_redraw();
+        // Only forward keyboard/IME events to egui when a keyboard-capable egui surface
+        // is active, preventing Tab/Arrow keys (e.g. `agy /` completion) from triggering
+        // egui widget focus navigation and hijacking terminal input.
+        let forward_to_egui = match &event {
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => self.egui_wants_keyboard_now(),
+            _ => true,
+        };
+        let (egui_consumed, egui_wants_kb) = if forward_to_egui {
+            if let Some(gpu) = self.gpu.as_mut() {
+                let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
+                if resp.repaint {
+                    gpu.window.request_redraw();
+                }
+                (resp.consumed, self.egui_wants_keyboard_now())
+            } else {
+                (false, false)
             }
-            (
-                resp.consumed,
-                gpu.egui_ctx.egui_wants_keyboard_input() || self.ui_state.any_modal_open(),
-            )
         } else {
             (false, false)
         };
@@ -2749,6 +2778,17 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                                 g.window.request_redraw();
                             }
                         }
+                    }
+                    return;
+                }
+                if button == MouseButton::Left
+                    && (self.ui_state.renaming_tab.is_some()
+                        || self.ui_state.renaming_ws.is_some())
+                {
+                    // Clicking outside the inline rename box should commit via lost_focus()
+                    // without starting a stray terminal selection.
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
                     }
                     return;
                 }
@@ -3012,6 +3052,43 @@ fn open_link_target(target: &LinkTarget, tr: &i18n::Strings) -> std::io::Result<
 fn write_clipboard_transient(text: &str) -> std::result::Result<(), String> {
     let mut cb = Clipboard::new().ok();
     write_clipboard_with_retry(&mut cb, text)
+}
+
+fn load_app_icon() -> Option<Icon> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let src = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => src.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in src.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
+fn egui_needs_keyboard_focus(
+    any_modal_open: bool,
+    tab_switcher_open: bool,
+    context_menu_open: bool,
+    find_focus_pending: bool,
+    text_edit_focused: bool,
+    any_popup_open: bool,
+) -> bool {
+    any_modal_open
+        || tab_switcher_open
+        || context_menu_open
+        || find_focus_pending
+        || text_edit_focused
+        || any_popup_open
 }
 
 fn normalize_dir_key(raw: &str) -> String {
@@ -3423,4 +3500,39 @@ fn init_gpu(window: Arc<Window>, config: &AppConfig) -> Result<GpuState> {
         egui_renderer,
         available_mono_fonts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egui_needs_keyboard_focus_only_for_keyboard_surfaces() {
+        assert!(!egui_needs_keyboard_focus(
+            false, false, false, false, false, false
+        ));
+        assert!(egui_needs_keyboard_focus(
+            true, false, false, false, false, false
+        ));
+        assert!(egui_needs_keyboard_focus(
+            false, true, false, false, false, false
+        ));
+        assert!(egui_needs_keyboard_focus(
+            false, false, true, false, false, false
+        ));
+        assert!(egui_needs_keyboard_focus(
+            false, false, false, true, false, false
+        ));
+        assert!(egui_needs_keyboard_focus(
+            false, false, false, false, true, false
+        ));
+        assert!(egui_needs_keyboard_focus(
+            false, false, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_cleanly() {
+        assert!(load_app_icon().is_some(), "embedded aeterm-icon.png should decode");
+    }
 }

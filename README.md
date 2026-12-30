@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="crates/app/assets/aeterm-icon.png" width="84" height="84" alt="aeterm icon" />
+
 # aeterm
 
 **A lightweight, GPU-accelerated native terminal for Windows 11**

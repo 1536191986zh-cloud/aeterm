@@ -5,36 +5,49 @@ use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
 // Eliminates all Unicode symbol tofu boxes across fonts and DPI scales.
 
 pub fn draw_app_logo(painter: &Painter, center: Pos2, accent: Color32) {
-    let badge = Rect::from_center_size(center, Vec2::splat(18.0));
-    painter.rect_filled(badge, CornerRadius::same(5), accent);
+    let badge = Rect::from_center_size(center, Vec2::splat(20.0));
+    painter.rect_filled(badge, CornerRadius::same(5), Color32::from_rgb(15, 17, 27));
     painter.rect_stroke(
         badge,
         CornerRadius::same(5),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125),
+        ),
         egui::StrokeKind::Inside,
     );
-    let fg = Stroke::new(1.5, Color32::WHITE);
-    // `>_`
+
+    // Compact geometric `A>` monogram matching the desktop app icon.
+    let cx = center.x;
+    let cy = center.y;
+    let white = Color32::from_rgb(238, 242, 255);
+    let cyan = Color32::from_rgb(76, 194, 255);
+
+    // `A`
+    let a_stroke = Stroke::new(1.5, white);
+    let apex = Pos2::new(cx - 3.3, cy - 4.2);
+    painter.line_segment([Pos2::new(cx - 6.3, cy + 4.4), apex], a_stroke);
+    painter.line_segment([apex, Pos2::new(cx - 0.3, cy + 4.4)], a_stroke);
     painter.line_segment(
-        [
-            Pos2::new(center.x - 4.2, center.y - 3.0),
-            Pos2::new(center.x - 1.2, center.y),
-        ],
-        fg,
+        [Pos2::new(cx - 4.9, cy + 1.5), Pos2::new(cx - 1.7, cy + 1.5)],
+        Stroke::new(1.3, accent),
+    );
+
+    // `>`
+    let gt_stroke = Stroke::new(1.45, Color32::from_rgb(112, 146, 255));
+    painter.line_segment(
+        [Pos2::new(cx + 1.5, cy - 3.4), Pos2::new(cx + 5.2, cy - 0.1)],
+        gt_stroke,
     );
     painter.line_segment(
-        [
-            Pos2::new(center.x - 1.2, center.y),
-            Pos2::new(center.x - 4.2, center.y + 3.0),
-        ],
-        fg,
+        [Pos2::new(cx + 5.2, cy - 0.1), Pos2::new(cx + 1.5, cy + 3.1)],
+        gt_stroke,
     );
+
+    // `_` cursor bar
     painter.line_segment(
-        [
-            Pos2::new(center.x + 0.4, center.y + 3.0),
-            Pos2::new(center.x + 4.4, center.y + 3.0),
-        ],
-        fg,
+        [Pos2::new(cx + 2.0, cy + 4.6), Pos2::new(cx + 6.0, cy + 4.6)],
+        Stroke::new(1.4, cyan),
     );
 }
 

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="crates/app/assets/aeterm-icon.png" width="84" height="84" alt="aeterm icon" />
+
 # aeterm
 
 **面向 Windows 11 的轻量原生 GPU 终端工作台**

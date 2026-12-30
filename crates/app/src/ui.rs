@@ -294,6 +294,29 @@ pub struct TabSwitcherState {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct RenameTabState {
+    pub ws_idx: usize,
+    pub tab_idx: usize,
+    pub buf: String,
+    pub in_sidebar: bool,
+    pub focus_pending: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenameWsState {
+    pub ws_idx: usize,
+    pub buf: String,
+    pub focus_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineRenameResult {
+    Editing,
+    Commit,
+    Cancel,
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub show_new_workspace: bool,
@@ -302,9 +325,8 @@ pub struct UiState {
     pub new_ws_name_edited: bool,
     pub new_ws_dir: String,
     pub new_ws_error: Option<String>,
-    /// `(ws_idx, tab_idx, edit_buffer, in_sidebar)`
-    pub renaming_tab: Option<(usize, usize, String, bool)>,
-    pub renaming_ws: Option<(usize, String)>,
+    pub renaming_tab: Option<RenameTabState>,
+    pub renaming_ws: Option<RenameWsState>,
     pub tab_switcher: Option<TabSwitcherState>,
     pub dragging_tab: Option<usize>,
     pub dragging_sidebar_tab: Option<(usize, usize)>,
@@ -674,7 +696,7 @@ pub fn draw_chrome(
                                             let is_renaming_ws = state
                                                 .renaming_ws
                                                 .as_ref()
-                                                .is_some_and(|(i, _)| *i == ws_idx);
+                                                .is_some_and(|r| r.ws_idx == ws_idx);
 
                                             let chev_resp = ui.interact(
                                                 chev_rect,
@@ -781,7 +803,7 @@ pub fn draw_chrome(
 
                                             // 4. Folder icon + adaptive workspace name + collapsed badge/attention dot
                                             if is_renaming_ws {
-                                                if let Some((_, ref mut buf)) = state.renaming_ws {
+                                                if let Some(ref mut r) = state.renaming_ws {
                                                     let te_rect = egui::Rect::from_min_max(
                                                         egui::pos2(
                                                             main_rect.min.x + 2.0,
@@ -792,28 +814,29 @@ pub fn draw_chrome(
                                                             main_rect.max.y - 4.0,
                                                         ),
                                                     );
-                                                    let te = ui.put(
+                                                    match draw_inline_rename(
+                                                        ui,
                                                         te_rect,
-                                                        egui::TextEdit::singleline(buf)
-                                                            .desired_width(te_rect.width()),
-                                                    );
-                                                    te.request_focus();
-                                                    if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                                        let name = buf.trim().to_string();
-                                                        if !name.is_empty() {
-                                                            actions.push(
-                                                                UiAction::RenameWorkspace {
-                                                                    idx: ws_idx,
-                                                                    name,
-                                                                },
-                                                            );
+                                                        &mut r.buf,
+                                                        &mut r.focus_pending,
+                                                    ) {
+                                                        InlineRenameResult::Commit => {
+                                                            if let Some(name) =
+                                                                resolve_ws_rename(&r.buf)
+                                                            {
+                                                                actions.push(
+                                                                    UiAction::RenameWorkspace {
+                                                                        idx: ws_idx,
+                                                                        name,
+                                                                    },
+                                                                );
+                                                            }
+                                                            state.renaming_ws = None;
                                                         }
-                                                        state.renaming_ws = None;
-                                                    } else if ui
-                                                        .input(|i| i.key_pressed(Key::Escape))
-                                                        || te.lost_focus()
-                                                    {
-                                                        state.renaming_ws = None;
+                                                        InlineRenameResult::Cancel => {
+                                                            state.renaming_ws = None;
+                                                        }
+                                                        InlineRenameResult::Editing => {}
                                                     }
                                                 }
                                             } else {
@@ -949,8 +972,11 @@ pub fn draw_chrome(
 
                                             main_resp.context_menu(|ui| {
                                                 if ui.button(tr.menu_rename).clicked() {
-                                                    state.renaming_ws =
-                                                        Some((ws_idx, ws.name.clone()));
+                                                    state.renaming_ws = Some(RenameWsState {
+                                                        ws_idx,
+                                                        buf: ws.name.clone(),
+                                                        focus_pending: true,
+                                                    });
                                                     ui.close();
                                                 }
                                                 if ui.button(tr.menu_new_terminal_here).clicked() {
@@ -1049,8 +1075,10 @@ pub fn draw_chrome(
                                                     let is_renaming_tab = state
                                                         .renaming_tab
                                                         .as_ref()
-                                                        .is_some_and(|(w, t, _, in_sb)| {
-                                                            *w == ws_idx && *t == t_idx && *in_sb
+                                                        .is_some_and(|r| {
+                                                            r.ws_idx == ws_idx
+                                                                && r.tab_idx == t_idx
+                                                                && r.in_sidebar
                                                         });
 
                                                     let row_resp = ui.interact(
@@ -1166,36 +1194,28 @@ pub fn draw_chrome(
                                                     );
 
                                                     if is_renaming_tab {
-                                                        if let Some((_, _, ref mut buf, _)) =
-                                                            state.renaming_tab
+                                                        if let Some(ref mut r) = state.renaming_tab
                                                         {
-                                                            let te_resp = ui.put(
+                                                            match draw_inline_rename(
+                                                                ui,
                                                                 title_rect,
-                                                                egui::TextEdit::singleline(buf)
-                                                                    .desired_width(
-                                                                        title_rect.width(),
-                                                                    ),
-                                                            );
-                                                            te_resp.request_focus();
-                                                            if ui.input(|i| {
-                                                                i.key_pressed(Key::Enter)
-                                                            }) {
-                                                                let trimmed =
-                                                                    buf.trim().to_string();
-                                                                actions.push(
-                                                                    UiAction::RenameTabInWorkspace {
-                                                                        ws_idx,
-                                                                        tab_idx: t_idx,
-                                                                        title: (!trimmed.is_empty())
-                                                                            .then_some(trimmed),
-                                                                    },
-                                                                );
-                                                                state.renaming_tab = None;
-                                                            } else if ui.input(|i| {
-                                                                i.key_pressed(Key::Escape)
-                                                            }) || te_resp.lost_focus()
-                                                            {
-                                                                state.renaming_tab = None;
+                                                                &mut r.buf,
+                                                                &mut r.focus_pending,
+                                                            ) {
+                                                                InlineRenameResult::Commit => {
+                                                                    actions.push(
+                                                                        UiAction::RenameTabInWorkspace {
+                                                                            ws_idx,
+                                                                            tab_idx: t_idx,
+                                                                            title: resolve_tab_rename(&r.buf),
+                                                                        },
+                                                                    );
+                                                                    state.renaming_tab = None;
+                                                                }
+                                                                InlineRenameResult::Cancel => {
+                                                                    state.renaming_tab = None;
+                                                                }
+                                                                InlineRenameResult::Editing => {}
                                                             }
                                                         }
                                                     } else {
@@ -1305,12 +1325,13 @@ pub fn draw_chrome(
                                                     } else if row_resp.double_clicked()
                                                         && !is_renaming_tab
                                                     {
-                                                        state.renaming_tab = Some((
+                                                        state.renaming_tab = Some(RenameTabState {
                                                             ws_idx,
-                                                            t_idx,
-                                                            tab.display_title().to_string(),
-                                                            true,
-                                                        ));
+                                                            tab_idx: t_idx,
+                                                            buf: tab.display_title().to_string(),
+                                                            in_sidebar: true,
+                                                            focus_pending: true,
+                                                        });
                                                     } else if row_resp.clicked() && !is_renaming_tab
                                                     {
                                                         actions.push(
@@ -1754,33 +1775,33 @@ pub fn draw_chrome(
                                         let is_renaming = state
                                             .renaming_tab
                                             .as_ref()
-                                            .is_some_and(|(w, i, _, in_sb)| {
-                                                *w == input.active_workspace
-                                                    && *i == idx
-                                                    && !*in_sb
+                                            .is_some_and(|r| {
+                                                r.ws_idx == input.active_workspace
+                                                    && r.tab_idx == idx
+                                                    && !r.in_sidebar
                                             });
                                         if is_renaming {
-                                            if let Some((_, _, ref mut buf, _)) = state.renaming_tab
-                                            {
-                                                let te_resp = ui.put(
+                                            if let Some(ref mut r) = state.renaming_tab {
+                                                match draw_inline_rename(
+                                                    ui,
                                                     title_rect,
-                                                    egui::TextEdit::singleline(buf)
-                                                        .desired_width(title_rect.width()),
-                                                );
-                                                te_resp.request_focus();
-                                                if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                                    let trimmed = buf.trim().to_string();
-                                                    actions.push(UiAction::RenameTabInWorkspace {
-                                                        ws_idx: input.active_workspace,
-                                                        tab_idx: idx,
-                                                        title: (!trimmed.is_empty())
-                                                            .then_some(trimmed),
-                                                    });
-                                                    state.renaming_tab = None;
-                                                } else if ui.input(|i| i.key_pressed(Key::Escape))
-                                                    || te_resp.lost_focus()
-                                                {
-                                                    state.renaming_tab = None;
+                                                    &mut r.buf,
+                                                    &mut r.focus_pending,
+                                                ) {
+                                                    InlineRenameResult::Commit => {
+                                                        actions.push(
+                                                            UiAction::RenameTabInWorkspace {
+                                                                ws_idx: input.active_workspace,
+                                                                tab_idx: idx,
+                                                                title: resolve_tab_rename(&r.buf),
+                                                            },
+                                                        );
+                                                        state.renaming_tab = None;
+                                                    }
+                                                    InlineRenameResult::Cancel => {
+                                                        state.renaming_tab = None;
+                                                    }
+                                                    InlineRenameResult::Editing => {}
                                                 }
                                             }
                                         } else {
@@ -1822,12 +1843,13 @@ pub fn draw_chrome(
                                         if close_clicked || resp.middle_clicked() {
                                             actions.push(UiAction::CloseTab(idx));
                                         } else if resp.double_clicked() && !is_renaming {
-                                            state.renaming_tab = Some((
-                                                input.active_workspace,
-                                                idx,
-                                                tab.display_title().to_string(),
-                                                false,
-                                            ));
+                                            state.renaming_tab = Some(RenameTabState {
+                                                ws_idx: input.active_workspace,
+                                                tab_idx: idx,
+                                                buf: tab.display_title().to_string(),
+                                                in_sidebar: false,
+                                                focus_pending: true,
+                                            });
                                         } else if resp.clicked() && !is_renaming {
                                             actions.push(UiAction::SelectTab(idx));
                                         }
@@ -3802,6 +3824,18 @@ pub fn draw_chrome(
         }
     }
 
+    let any_popup = egui::Popup::is_any_open(&ctx);
+    let egui_kb_surface = state.any_modal_open()
+        || state.tab_switcher.is_some()
+        || state.context_menu_pos.is_some()
+        || any_popup
+        || ctx.text_edit_focused();
+    if !egui_kb_surface {
+        if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(focused_id));
+        }
+    }
+
     UiFrameOutput {
         actions,
         terminal_viewport_logical: Rect::new(
@@ -3810,15 +3844,74 @@ pub fn draw_chrome(
             central.width(),
             central.height(),
         ),
-        egui_wants_keyboard: ctx.egui_wants_keyboard_input()
-            || state.any_modal_open()
-            || state.tab_switcher.is_some(),
+        egui_wants_keyboard: egui_kb_surface,
         egui_wants_pointer: ctx.egui_wants_pointer_input()
             || state.any_modal_open()
             || state.context_menu_pos.is_some()
             || state.tab_switcher.is_some()
             || state.resizing_sidebar,
     }
+}
+
+fn resolve_ws_rename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn resolve_tab_rename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn resolve_inline_rename_event(
+    escape_pressed: bool,
+    enter_pressed: bool,
+    lost_focus: bool,
+) -> InlineRenameResult {
+    // Check Escape before lost_focus because egui also flags lost_focus on Escape.
+    if escape_pressed {
+        InlineRenameResult::Cancel
+    } else if enter_pressed || lost_focus {
+        InlineRenameResult::Commit
+    } else {
+        InlineRenameResult::Editing
+    }
+}
+
+fn draw_inline_rename(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    buf: &mut String,
+    focus_pending: &mut bool,
+) -> InlineRenameResult {
+    let out = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            egui::TextEdit::singleline(buf)
+                .desired_width(rect.width())
+                .show(ui)
+        })
+        .inner;
+    if *focus_pending {
+        out.response.request_focus();
+        let char_len = buf.chars().count();
+        let mut te_state = out.state;
+        te_state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(char_len),
+        )));
+        te_state.store(ui.ctx(), out.response.id);
+        *focus_pending = false;
+        return InlineRenameResult::Editing;
+    }
+
+    let escape = ui.input(|i| i.key_pressed(Key::Escape));
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let result = resolve_inline_rename_event(escape, enter, out.response.lost_focus());
+    if result != InlineRenameResult::Editing && out.response.has_focus() {
+        ui.ctx()
+            .memory_mut(|m| m.surrender_focus(out.response.id));
+    }
+    result
 }
 
 fn draw_modal_scrim(ctx: &Context, id_salt: &str, p: &FluentPalette) -> bool {
@@ -4069,7 +4162,13 @@ fn show_tab_context_menu(
         ui.close();
     }
     if ui.button(tr.tab_rename).clicked() {
-        state.renaming_tab = Some((ws_idx, idx, current_title.to_string(), in_sidebar));
+        state.renaming_tab = Some(RenameTabState {
+            ws_idx,
+            tab_idx: idx,
+            buf: current_title.to_string(),
+            in_sidebar,
+            focus_pending: true,
+        });
         ui.close();
     }
     if has_custom_title && ui.button(tr.tab_reset_auto_title).clicked() {
@@ -4516,6 +4615,62 @@ mod tests {
         assert_eq!(
             layout_expanded.terminal_viewport_logical,
             layout_collapsed.terminal_viewport_logical
+        );
+    }
+
+    #[test]
+    fn inline_rename_event_resolution_and_empty_boundaries() {
+        // Escape must cancel even when egui simultaneously reports lost_focus.
+        assert_eq!(
+            resolve_inline_rename_event(true, false, true),
+            InlineRenameResult::Cancel
+        );
+        assert_eq!(
+            resolve_inline_rename_event(true, true, true),
+            InlineRenameResult::Cancel
+        );
+        // Enter and click-away lost_focus both commit changes.
+        assert_eq!(
+            resolve_inline_rename_event(false, true, false),
+            InlineRenameResult::Commit
+        );
+        assert_eq!(
+            resolve_inline_rename_event(false, false, true),
+            InlineRenameResult::Commit
+        );
+        assert_eq!(
+            resolve_inline_rename_event(false, false, false),
+            InlineRenameResult::Editing
+        );
+
+        // Trimming and empty semantics: None preserves ws name / resets tab auto-title.
+        assert_eq!(resolve_ws_rename("  api-server  "), Some("api-server".into()));
+        assert_eq!(resolve_ws_rename("   "), None);
+        assert_eq!(resolve_tab_rename("  Fix IME  "), Some("Fix IME".into()));
+        assert_eq!(resolve_tab_rename(""), None);
+    }
+
+    #[test]
+    fn stray_button_focus_is_surrendered_when_no_egui_kb_surface_open() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        let mut state = UiState::default();
+        let theme = ThemeConfig::obsidian();
+        let workspaces = vec![Workspace::new(
+            "aeterm",
+            PathBuf::from(r"C:\Projects\aeterm"),
+            Tab::new("pwsh", PaneId::new()),
+        )];
+
+        // Frame 1 registers widgets and allocates IDs.
+        let _ = run_chrome_frame(&ctx, &mut state, &workspaces, &theme, None);
+        // Simulate stray focus landing on a non-TextEdit button (e.g. from Tab/Arrow).
+        ctx.memory_mut(|m| m.request_focus(Id::unique("sidebar_collapse_btn")));
+        let out = run_chrome_frame(&ctx, &mut state, &workspaces, &theme, None);
+        assert!(!out.egui_wants_keyboard);
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "stray non-TextEdit focus should be surrendered back to terminal"
         );
     }
 }
