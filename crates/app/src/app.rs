@@ -1,5 +1,5 @@
 use crate::i18n;
-use crate::ime::TerminalImeState;
+use crate::ime::{ImeOwner, TerminalImeState};
 use crate::ui::{
     apply_egui_theme, configure_egui_fonts, draw_chrome, PaletteCmd, SettingsTab,
     TabSwitcherState, UiAction, UiFrameInput, UiState,
@@ -478,10 +478,22 @@ impl AetermApp {
             .map(|t| t.pane_id)
     }
 
+    fn cancel_terminal_ime(&mut self) {
+        if self.ime.is_composing() {
+            if let Some(gpu) = &self.gpu {
+                self.ime.cancel_composition(&gpu.window);
+            } else {
+                self.ime.clear();
+            }
+        }
+    }
+
     fn new_tab(&mut self, shell_id: Option<String>) {
-        let Some(ws) = self.workspaces.get(self.active_workspace) else {
+        if self.active_workspace >= self.workspaces.len() {
             return;
-        };
+        }
+        self.cancel_terminal_ime();
+        let ws = &self.workspaces[self.active_workspace];
         let cwd = self
             .active_pane_id()
             .and_then(|pid| self.panes.get(&pid))
@@ -540,6 +552,7 @@ impl AetermApp {
             .get_mut(self.active_workspace)
             .is_some_and(|ws| ws.select_tab(idx));
         if changed {
+            self.cancel_terminal_ime();
             if self.ui_state.show_find {
                 self.refresh_search(
                     self.ui_state.find_query.clone(),
@@ -569,6 +582,7 @@ impl AetermApp {
         self.kill_and_remove_pane(removed_pane);
 
         if ws_idx == self.active_workspace {
+            self.cancel_terminal_ime();
             self.ui_state.tab_switcher = None;
             self.ui_state.renaming_tab = None;
             self.ui_state.dragging_tab = None;
@@ -721,6 +735,7 @@ impl AetermApp {
                 .get_mut(self.active_workspace)
                 .is_some_and(|ws| ws.select_tab_by_id(tid));
             if changed {
+                self.cancel_terminal_ime();
                 if self.ui_state.show_find {
                     self.refresh_search(
                         self.ui_state.find_query.clone(),
@@ -925,6 +940,7 @@ impl AetermApp {
                 }
                 UiAction::SelectWorkspace(idx) => {
                     if idx < self.workspaces.len() && idx != self.active_workspace {
+                        self.cancel_terminal_ime();
                         self.active_workspace = idx;
                         self.ui_state.tab_switcher = None;
                         self.ui_state.renaming_tab = None;
@@ -1575,8 +1591,28 @@ impl AetermApp {
         });
         let ui_out = ui_out.expect("egui frame output produced");
         self.egui_wants_pointer = ui_out.egui_wants_pointer;
+        let ime_owner = if full_output.platform_output.ime.is_some() {
+            ImeOwner::EguiText
+        } else if ui_out.egui_wants_keyboard {
+            ImeOwner::EguiModal
+        } else {
+            ImeOwner::Terminal
+        };
+        let ime_transition = self.ime.transition_owner(ime_owner, active_pane);
+        if ime_transition.interrupt_os_composition {
+            gpu.window.set_ime_allowed(false);
+            gpu.window.set_ime_allowed(true);
+            self.ime.mark_ime_allowed(true);
+        }
+        if ime_transition.suppress_egui_ime_disable {
+            // Prevent egui-winit from calling window.set_ime_allowed(false) when leaving a TextEdit.
+            gpu.egui_state.set_allow_ime(false);
+        }
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
+        if ime_owner == ImeOwner::Terminal {
+            self.ime.ensure_ime_allowed(&gpu.window);
+        }
 
         let term_vp_phys = Rect::new(
             ui_out.terminal_viewport_logical.x * scale,
@@ -1628,26 +1664,27 @@ impl AetermApp {
             })
             .collect();
 
-        if !ui_out.egui_wants_keyboard {
+        if ime_owner == ImeOwner::Terminal {
             if let Some((_, rect, snap)) = snapshots
                 .iter()
                 .find(|(pid, _, _)| Some(*pid) == active_pane)
             {
-                TerminalImeState::sync_cursor_area(
+                self.ime.sync_cursor_area(
                     &gpu.window,
                     *rect,
                     pad_x,
                     pad_y,
                     snap.cursor,
+                    snap.rows,
                     metrics,
                 );
             }
         }
 
-        let preedit = if ui_out.egui_wants_keyboard {
-            None
-        } else {
+        let preedit = if ime_owner == ImeOwner::Terminal {
             self.ime.active_preedit()
+        } else {
+            None
         };
 
         let render_inputs: Vec<PaneRenderInput<'_>> = snapshots
@@ -1838,6 +1875,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 .expect("create main winit window"),
         );
         window.set_ime_allowed(true);
+        self.ime.mark_ime_allowed(true);
         apply_win11_backdrop(&window, self.config.appearance.backdrop);
 
         let gpu = match init_gpu(Arc::clone(&window), &self.config) {
@@ -2047,12 +2085,15 @@ impl ApplicationHandler<AppEvent> for AetermApp {
         if let WindowEvent::Focused(focused) = event {
             self.window_focused = focused;
             if !focused {
+                self.cancel_terminal_ime();
                 self.selecting_pane = None;
                 self.dragging_scrollbar = None;
                 self.next_autoscroll_at = None;
                 self.tui_mouse_pressed_pane = None;
                 self.ui_state.tab_switcher = None;
                 self.hovered_link = None;
+            } else {
+                self.ime.invalidate_cursor_area();
             }
             self.reset_cursor_blink();
             if let Some(g) = &self.gpu {
@@ -2061,53 +2102,60 @@ impl ApplicationHandler<AppEvent> for AetermApp {
         }
 
         if let WindowEvent::KeyboardInput {
-            event: ref key_ev, ..
+            event: ref key_ev,
+            is_synthetic,
+            ..
         } = event
         {
-            if key_ev.state == ElementState::Pressed && self.ui_state.tab_switcher.is_some() {
-                let handled = match &key_ev.logical_key {
-                    Key::Named(NamedKey::Escape) => {
-                        self.ui_state.tab_switcher = None;
-                        true
+            if !(is_synthetic && key_ev.state == ElementState::Pressed) {
+                if key_ev.state == ElementState::Pressed && self.ui_state.tab_switcher.is_some() {
+                    let handled = match &key_ev.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.ui_state.tab_switcher = None;
+                            true
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            self.commit_tab_switcher(None);
+                            true
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            self.step_tab_switcher(!self.modifiers.shift_key());
+                            true
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            self.step_tab_switcher(true);
+                            true
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            self.step_tab_switcher(false);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        if let Some(g) = &self.gpu {
+                            g.window.request_redraw();
+                        }
+                        return;
                     }
-                    Key::Named(NamedKey::Enter) => {
-                        self.commit_tab_switcher(None);
-                        true
-                    }
-                    Key::Named(NamedKey::Tab) => {
-                        self.step_tab_switcher(!self.modifiers.shift_key());
-                        true
-                    }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        self.step_tab_switcher(true);
-                        true
-                    }
-                    Key::Named(NamedKey::ArrowUp) => {
-                        self.step_tab_switcher(false);
-                        true
-                    }
-                    _ => false,
-                };
-                if handled {
+                }
+
+                let egui_wants_kb_now = self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.egui_ctx.egui_wants_keyboard_input())
+                    || self.ui_state.any_modal_open();
+                let is_ime_key = matches!(key_ev.logical_key, Key::Named(NamedKey::Process))
+                    || (!egui_wants_kb_now && self.ime.is_composing());
+                if !is_ime_key
+                    && key_ev.state == ElementState::Pressed
+                    && self.handle_shortcut(&key_ev.logical_key, egui_wants_kb_now)
+                {
                     if let Some(g) = &self.gpu {
                         g.window.request_redraw();
                     }
                     return;
                 }
-            }
-
-            let egui_wants_kb_now = self
-                .gpu
-                .as_ref()
-                .is_some_and(|g| g.egui_ctx.egui_wants_keyboard_input())
-                || self.ui_state.any_modal_open();
-            if key_ev.state == ElementState::Pressed
-                && self.handle_shortcut(&key_ev.logical_key, egui_wants_kb_now)
-            {
-                if let Some(g) = &self.gpu {
-                    g.window.request_redraw();
-                }
-                return;
             }
         }
 
@@ -2146,13 +2194,24 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 if !egui_wants_kb {
                     match ime_ev {
                         Ime::Preedit(text, cursor) => {
+                            if !text.is_empty() && !self.ime.is_composing() {
+                                if let Some(pid) = self.active_pane_id() {
+                                    if let Some(rt) = self.panes.get(&pid) {
+                                        rt.terminal.clear_selection();
+                                        rt.terminal.scroll_to_bottom();
+                                    }
+                                }
+                            }
                             self.ime.set_preedit(text, cursor);
+                            self.reset_cursor_blink();
                         }
                         Ime::Commit(text) => {
                             self.ime.clear();
                             if !text.is_empty() {
                                 if let Some(pid) = self.active_pane_id() {
                                     if let Some(rt) = self.panes.get(&pid) {
+                                        rt.terminal.clear_selection();
+                                        rt.terminal.scroll_to_bottom();
                                         let _ = self.pty.write(rt.session_id, text.as_bytes());
                                         self.reset_cursor_blink();
                                     }
@@ -2160,7 +2219,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                             }
                         }
                         Ime::Disabled => self.ime.clear(),
-                        Ime::Enabled => {}
+                        Ime::Enabled => self.ime.invalidate_cursor_area(),
                     }
                     if let Some(g) = &self.gpu {
                         g.window.request_redraw();
@@ -2435,11 +2494,17 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     }
                 }
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. } => {
-                if egui_wants_kb || key_ev.state != ElementState::Pressed {
-                    return;
-                }
-                if self.ime.active_preedit().is_some() {
+            WindowEvent::KeyboardInput {
+                event: key_ev,
+                is_synthetic,
+                ..
+            } => {
+                if egui_wants_kb
+                    || key_ev.state != ElementState::Pressed
+                    || is_synthetic
+                    || matches!(key_ev.logical_key, Key::Named(NamedKey::Process))
+                    || self.ime.is_composing()
+                {
                     return;
                 }
                 let Some(pid) = self.active_pane_id() else {

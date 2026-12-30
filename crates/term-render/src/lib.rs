@@ -3,4 +3,4 @@ pub mod box_drawing;
 pub mod renderer;
 
 pub use atlas::{CellMetrics, GlyphAtlas};
-pub use renderer::{PaneRenderInput, TerminalRenderer};
+pub use renderer::{char_display_width, preedit_display_cols, PaneRenderInput, TerminalRenderer};

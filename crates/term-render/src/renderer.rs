@@ -427,8 +427,14 @@ impl TerminalRenderer {
             }
 
             // Cursor
+            let active_preedit = pane
+                .focused
+                .then_some(pane.preedit)
+                .flatten()
+                .filter(|(s, _)| !s.is_empty());
+
             let cur = pane.snapshot.cursor;
-            if cur.visible {
+            if cur.visible && active_preedit.is_none() {
                 let cx = origin_x + cur.col as f32 * metrics.width;
                 let cy = origin_y + cur.line as f32 * metrics.height;
                 let effective_shape = pane.cursor_style_override.unwrap_or(cur.shape);
@@ -464,43 +470,73 @@ impl TerminalRenderer {
                 } else if !pane.focused {
                     self.push_rect_outline(cx, cy, metrics.width, metrics.height, 1.0, cur_color);
                 }
+            }
 
-                // Active Chinese IME preedit overlay anchored at the cursor.
-                if let Some((preedit, _)) = pane.preedit {
-                    if !preedit.is_empty() && pane.focused {
-                        let mut x = cx;
-                        for ch in preedit.chars() {
-                            let is_wide = ch as u32 > 0x7F;
-                            let adv = if is_wide {
-                                metrics.width * 2.0
-                            } else {
-                                metrics.width
-                            };
+            // Active Chinese IME preedit overlay anchored at the cursor.
+            // Kept outside `cur.visible` so TUI apps that hide the hardware cursor still show preedit.
+            if let Some((preedit, cursor_range)) = active_preedit {
+                if cur.line < pane.snapshot.rows && pane.snapshot.cols > 0 {
+                    let layout = layout_preedit_cells(
+                        preedit,
+                        cursor_range,
+                        cur.col.min(pane.snapshot.cols.saturating_sub(1)),
+                        cur.line,
+                        pane.snapshot.cols,
+                        pane.snapshot.rows,
+                    );
+                    for cell in &layout.cells {
+                        let x = origin_x + cell.col as f32 * metrics.width;
+                        let y = origin_y + cell.row as f32 * metrics.height;
+                        let adv = cell.width_cols as f32 * metrics.width;
+                        self.scratch
+                            .push(solid(x, y, adv, metrics.height, rgba(default_bg, 0.98)));
+                        if cell.is_selected {
                             self.scratch.push(solid(
                                 x,
-                                cy,
+                                y,
                                 adv,
                                 metrics.height,
-                                rgba(default_bg, 0.96),
+                                rgba(cursor_col_rgb, 0.28),
                             ));
-                            if let Some(entry) = self.atlas.get_or_rasterize(ch, false, false, is_wide) {
-                                self.scratch.push(QuadInstance {
-                                    pos: [x + entry.offset[0], cy + entry.offset[1]],
-                                    size: entry.size,
-                                    uv_min: entry.uv_min,
-                                    uv_max: entry.uv_max,
-                                    color: rgba(theme.foreground_rgb(), 1.0),
-                                    mode: if entry.is_color { 2 } else { 1 },
-                                });
-                            }
+                        }
+                        if let Some(entry) =
+                            self.atlas
+                                .get_or_rasterize(cell.ch, false, false, cell.width_cols >= 2)
+                        {
+                            self.scratch.push(QuadInstance {
+                                pos: [x + entry.offset[0], y + entry.offset[1]],
+                                size: entry.size,
+                                uv_min: entry.uv_min,
+                                uv_max: entry.uv_max,
+                                color: rgba(theme.foreground_rgb(), 1.0),
+                                mode: if entry.is_color { 2 } else { 1 },
+                            });
+                        }
+                        let (underline_h, underline_a) = if cell.is_selected {
+                            (2.5, 1.0)
+                        } else {
+                            (1.5, 0.72)
+                        };
+                        self.scratch.push(solid(
+                            x,
+                            y + metrics.height - underline_h,
+                            adv,
+                            underline_h,
+                            rgba(cursor_col_rgb, underline_a),
+                        ));
+                    }
+                    if let Some((c_col, c_row)) = layout.caret {
+                        if c_row < pane.snapshot.rows {
+                            let caret_x = origin_x + c_col as f32 * metrics.width;
+                            let caret_y = origin_y + c_row as f32 * metrics.height;
+                            let max_x = (pane.rect.x + pane.rect.width - 2.0).max(origin_x);
                             self.scratch.push(solid(
-                                x,
-                                cy + metrics.height - 2.0,
-                                adv,
-                                1.5,
+                                caret_x.min(max_x),
+                                caret_y,
+                                2.0,
+                                metrics.height,
                                 rgba(cursor_col_rgb, 1.0),
                             ));
-                            x += adv;
                         }
                     }
                 }
@@ -651,6 +687,130 @@ fn solid(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> QuadInstance {
     }
 }
 
+/// Returns the terminal cell width (0, 1, or 2) of a Unicode scalar value.
+pub fn char_display_width(ch: char) -> usize {
+    if ch.is_control() {
+        return 0;
+    }
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Returns total terminal display column width for an IME preedit string.
+pub fn preedit_display_cols(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreeditCell {
+    col: usize,
+    row: usize,
+    width_cols: usize,
+    ch: char,
+    is_selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreeditLayout {
+    cells: Vec<PreeditCell>,
+    caret: Option<(usize, usize)>,
+}
+
+fn layout_preedit_cells(
+    preedit: &str,
+    cursor_range: Option<(usize, usize)>,
+    start_col: usize,
+    start_row: usize,
+    cols: usize,
+    rows: usize,
+) -> PreeditLayout {
+    if preedit.is_empty() || cols == 0 || rows == 0 || start_row >= rows {
+        return PreeditLayout {
+            cells: Vec::new(),
+            caret: None,
+        };
+    }
+
+    let sel = cursor_range.map(|(raw_start, raw_end)| {
+        let s = raw_start.min(raw_end).min(preedit.len());
+        let e = raw_start.max(raw_end).min(preedit.len());
+        (s, e)
+    });
+    let caret_target = sel.and_then(|(s, e)| (s == e).then_some(s));
+
+    let mut cells = Vec::new();
+    let mut caret = None;
+    let mut col = start_col.min(cols.saturating_sub(1));
+    let mut row = start_row;
+
+    for (byte_start, ch) in preedit.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        let raw_w = char_display_width(ch);
+        if raw_w == 0 {
+            if caret.is_none() && caret_target.is_some_and(|t| byte_start >= t) && row < rows {
+                caret = Some((col.min(cols), row));
+            }
+            continue;
+        }
+        let w = raw_w.min(cols);
+        if col + w > cols && col > 0 {
+            col = 0;
+            row += 1;
+        }
+        if row >= rows {
+            break;
+        }
+        if caret.is_none() && caret_target.is_some_and(|t| byte_start >= t) {
+            caret = Some((col, row));
+        }
+        let is_selected = sel.is_some_and(|(s, e)| s < e && byte_start < e && byte_end > s);
+        cells.push(PreeditCell {
+            col,
+            row,
+            width_cols: w,
+            ch,
+            is_selected,
+        });
+        col += w;
+    }
+
+    if caret.is_none() && caret_target.is_some() && row < rows {
+        caret = Some((col.min(cols), row));
+    }
+
+    PreeditLayout { cells, caret }
+}
+
 fn rgba(rgb: [u8; 3], a: f32) -> [f32; 4] {
     [
         rgb[0] as f32 / 255.0,
@@ -658,4 +818,76 @@ fn rgba(rgb: [u8; 3], a: f32) -> [f32; 4] {
         rgb[2] as f32 / 255.0,
         a,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_char_and_preedit_display_widths() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('\n'), 0);
+        assert_eq!(char_display_width('\u{200B}'), 0);
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('é'), 1);
+        assert_eq!(char_display_width('—'), 1);
+        assert_eq!(char_display_width('中'), 2);
+        assert_eq!(char_display_width('，'), 2);
+        assert_eq!(char_display_width('！'), 2);
+        assert_eq!(char_display_width('😀'), 2);
+        assert_eq!(char_display_width('\u{303F}'), 1);
+        assert_eq!(preedit_display_cols("ni好，a"), 7);
+    }
+
+    #[test]
+    fn layouts_preedit_caret_in_middle_and_end() {
+        let mid = layout_preedit_cells("你好ab", Some(("你好".len(), "你好".len())), 2, 1, 20, 5);
+        assert_eq!(mid.cells.len(), 4);
+        assert_eq!((mid.cells[0].col, mid.cells[0].width_cols), (2, 2));
+        assert_eq!((mid.cells[1].col, mid.cells[1].width_cols), (4, 2));
+        assert_eq!((mid.cells[2].col, mid.cells[2].width_cols), (6, 1));
+        assert_eq!((mid.cells[3].col, mid.cells[3].width_cols), (7, 1));
+        assert_eq!(mid.caret, Some((6, 1)));
+        assert!(mid.cells.iter().all(|c| !c.is_selected));
+
+        let end = layout_preedit_cells("你好", Some((6, 6)), 16, 0, 20, 5);
+        assert_eq!(end.caret, Some((20, 0)));
+
+        let wrapped_end = layout_preedit_cells("你好", Some((6, 6)), 18, 0, 20, 5);
+        assert_eq!(wrapped_end.caret, Some((2, 1)));
+    }
+
+    #[test]
+    fn layouts_preedit_clause_selection_highlight() {
+        let text = "中文test";
+        let layout = layout_preedit_cells(text, Some((3, 6)), 0, 0, 20, 5);
+        assert_eq!(layout.caret, None);
+        assert!(!layout.cells[0].is_selected);
+        assert!(layout.cells[1].is_selected);
+        assert!(!layout.cells[2].is_selected);
+    }
+
+    #[test]
+    fn layouts_preedit_wraps_wide_char_and_clamps_bottom() {
+        let wrapped = layout_preedit_cells("a中b", None, 4, 0, 6, 2);
+        assert_eq!(wrapped.cells[0].col, 4);
+        assert_eq!(wrapped.cells[0].row, 0);
+        // Wide char does not fit at col 5 of width 6, so it wraps to row 1 col 0.
+        assert_eq!((wrapped.cells[1].col, wrapped.cells[1].row), (0, 1));
+        assert_eq!((wrapped.cells[2].col, wrapped.cells[2].row), (2, 1));
+
+        let clamped = layout_preedit_cells("a中b", Some((100, 100)), 4, 1, 6, 2);
+        assert_eq!(clamped.cells.len(), 1);
+        assert_eq!(clamped.cells[0].ch, 'a');
+        assert_eq!(clamped.caret, None);
+    }
+
+    #[test]
+    fn layouts_preedit_handles_out_of_bounds_or_mid_char_offsets_safely() {
+        let reversed = layout_preedit_cells("你好", Some((99, 1)), 0, 0, 20, 5);
+        assert_eq!(reversed.caret, None);
+        assert!(reversed.cells[0].is_selected);
+        assert!(reversed.cells[1].is_selected);
+    }
 }
