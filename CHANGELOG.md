@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-30
+
+### Fixed
+- Prevented `egui` keyboard focus navigation (`Tab` / arrow keys in `agy /...` completion or clicking sidebar/topbar controls) from hijacking terminal keyboard and IME input by gating keyboard/IME event forwarding to active egui keyboard surfaces and surrendering stray non-TextEdit focus.
+
+### Improved
+- Unified inline rename UX across workspace headers, sidebar terminal cards, and topbar tabs: one-shot initial focus with automatic select-all, auto-save on blur/click-outside or `Enter`, cancel on `Esc` (checked before `lost_focus`), empty tab title resets to auto-title while empty workspace preserves original name, and clicking outside no longer starts a stray terminal selection.
+
+### Added
+- Designed and integrated the geometric `A>` Obsidian brand icon (`assets/aeterm.svg`, multi-resolution `crates/app/assets/aeterm.ico` covering 16–256px, `crates/app/assets/aeterm-icon.png`), pure-Rust Windows PE `.rsrc` icon embedding in `crates/app/build.rs` (compatible with both `gnullvm` and `msvc`, zero external tools or crates), runtime `winit` window/taskbar icon loading, matching sidebar vector logo, and README header showcase.
+
 ## [1.0.2] - 2026-12-30
 
 ### Added
