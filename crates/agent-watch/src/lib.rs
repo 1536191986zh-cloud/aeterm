@@ -1,6 +1,6 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -201,7 +201,8 @@ impl AgentTracker {
 }
 
 const MAX_INPUT_LINE_CHARS: usize = 512;
-const MAX_TITLE_CHARS: usize = 48;
+const MAX_TITLE_CHARS: usize = 80;
+const MAX_COMMAND_CHARS: usize = 48;
 const MAX_RECENT_PROMPTS: usize = 5;
 
 /// Extracts a concise, stable task title from a user prompt or command argument.
@@ -266,7 +267,32 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 fn compact_command(line: &str) -> String {
     let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&normalized, MAX_TITLE_CHARS)
+    truncate_chars(&normalized, MAX_COMMAND_CHARS)
+}
+
+fn agent_display_name(agent_id: &str) -> String {
+    match agent_id {
+        "agy" => "agy".to_string(),
+        "claude" => "Claude".to_string(),
+        "codex" => "Codex".to_string(),
+        "opencode" => "OpenCode".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Agent".to_string(),
+            }
+        }
+    }
+}
+
+fn strip_windows_cmd_ext(name: &str) -> &str {
+    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+        if let Some(stem) = name.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    name
 }
 
 fn match_agent_command(line: &str) -> Option<(&'static str, &'static str, Option<String>)> {
@@ -284,7 +310,7 @@ fn match_agent_command(line: &str) -> Option<(&'static str, &'static str, Option
         .next()
         .unwrap_or(first_raw)
         .to_ascii_lowercase();
-    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    let stem = strip_windows_cmd_ext(&base);
 
     let (agent_id, display) = match stem {
         "agy" => ("agy", "agy"),
@@ -294,7 +320,7 @@ fn match_agent_command(line: &str) -> Option<(&'static str, &'static str, Option
         _ => return None,
     };
 
-    let inline_prompt = extract_inline_prompt(rest).and_then(|p| extract_task_title(&p));
+    let inline_prompt = extract_inline_prompt(agent_id, rest).and_then(|p| extract_task_title(&p));
     Some((agent_id, display, inline_prompt))
 }
 
@@ -319,13 +345,39 @@ fn split_first_token(s: &str) -> (&str, &str) {
     }
 }
 
-fn extract_inline_prompt(mut rest: &str) -> Option<String> {
+fn extract_inline_prompt(agent_id: &str, mut rest: &str) -> Option<String> {
+    let mut first_arg_checked = false;
     while !rest.is_empty() {
+        let starts_quoted = rest.starts_with('"') || rest.starts_with('\'');
         let (tok, next) = split_first_token(rest);
         if matches!(tok, "-p" | "--prompt" | "-i" | "--prompt-interactive") {
             let (prompt, _) = split_first_token(next);
             let trimmed = prompt.trim();
             return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if agent_id == "codex" && !first_arg_checked {
+            first_arg_checked = true;
+            let lower = tok.to_ascii_lowercase();
+            let is_subcommand = matches!(
+                lower.as_str(),
+                "resume"
+                    | "exec"
+                    | "login"
+                    | "logout"
+                    | "mcp"
+                    | "fork"
+                    | "cloud"
+                    | "review"
+                    | "apply"
+                    | "sandbox"
+                    | "features"
+                    | "completion"
+                    | "help"
+            );
+            if starts_quoted && !is_subcommand && !tok.starts_with('-') {
+                let trimmed = tok.trim();
+                return (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
         }
         rest = next;
     }
@@ -403,14 +455,17 @@ fn looks_like_shell_prompt(line: &str) -> bool {
 }
 
 /// Zero-config + hook-enhanced per-pane activity tracker.
-/// Detects active CLI agent sessions (especially `agy`), locks the first meaningful
-/// task title for stability, and reconciles OSC / output / hook lifecycle events.
+/// Detects active CLI agent sessions (`agy`, `codex`, etc.), syncs the authoritative
+/// Agent Session Title when available, uses first meaningful user input as a temporary
+/// placeholder, and reconciles OSC / output / hook lifecycle events.
 pub struct PaneActivityAnalyzer {
     agent_id: Option<String>,
     agent_display: Option<String>,
-    locked_agent_title: Option<String>,
+    session_id: Option<String>,
+    session_title: Option<String>,
+    prompt_fallback_title: Option<String>,
     active_command: Option<String>,
-    conversation_id: Option<String>,
+    agent_started_at: Option<SystemTime>,
     input_line_buf: String,
     recent_user_prompts: Vec<String>,
     tracker: AgentTracker,
@@ -432,14 +487,26 @@ impl PaneActivityAnalyzer {
         Self {
             agent_id: None,
             agent_display: None,
-            locked_agent_title: None,
+            session_id: None,
+            session_title: None,
+            prompt_fallback_title: None,
             active_command: None,
-            conversation_id: None,
+            agent_started_at: None,
             input_line_buf: String::new(),
             recent_user_prompts: Vec::new(),
             tracker: AgentTracker::from_profile(&agy_profile),
             last_prompt_at: None,
         }
+    }
+
+    fn switch_tracker_profile(&mut self, agent_id: &str) {
+        let profiles = builtin_profiles();
+        let profile = profiles
+            .iter()
+            .find(|p| p.id == agent_id)
+            .or_else(|| profiles.iter().find(|p| p.id == "agy"))
+            .expect("built-in agy profile");
+        self.tracker = AgentTracker::from_profile(profile);
     }
 
     pub fn state(&self) -> AgentState {
@@ -450,6 +517,10 @@ impl PaneActivityAnalyzer {
         self.agent_id.is_some()
     }
 
+    pub fn agent_id(&self) -> Option<&str> {
+        self.agent_id.as_deref()
+    }
+
     pub fn agent_label(&self) -> Option<&str> {
         self.agent_display.as_deref()
     }
@@ -458,15 +529,55 @@ impl PaneActivityAnalyzer {
         self.active_command.as_deref()
     }
 
-    pub fn conversation_id(&self) -> Option<&str> {
-        self.conversation_id.as_deref()
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
     }
 
+    pub fn conversation_id(&self) -> Option<&str> {
+        self.session_id()
+    }
+
+    pub fn session_title(&self) -> Option<&str> {
+        self.session_title.as_deref()
+    }
+
+    pub fn prompt_fallback_title(&self) -> Option<&str> {
+        self.prompt_fallback_title.as_deref()
+    }
+
+    pub fn agent_started_at(&self) -> Option<SystemTime> {
+        self.agent_started_at
+    }
+
+    pub fn bind_session_id(&mut self, sid: String) {
+        if sid.trim().is_empty() {
+            return;
+        }
+        if self.session_id.as_deref() != Some(sid.as_str()) {
+            self.session_id = Some(sid);
+            self.session_title = None;
+        }
+    }
+
+    pub fn set_session_title(&mut self, title: Option<String>) {
+        let cleaned = title.and_then(|t| {
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        if let Some(t) = cleaned {
+            self.session_title = Some(t);
+        } else {
+            self.session_title = None;
+        }
+    }
+
+    /// Returns the best suggested tab title without falling back to `agent_label()`,
+    /// so live OSC titles are not shadowed when no session/prompt title exists yet.
     pub fn suggested_title(&self) -> Option<&str> {
         if self.agent_id.is_some() {
-            self.locked_agent_title
+            self.session_title
                 .as_deref()
-                .or(self.agent_display.as_deref())
+                .or(self.prompt_fallback_title.as_deref())
         } else {
             self.active_command.as_deref()
         }
@@ -494,15 +605,23 @@ impl PaneActivityAnalyzer {
         state: AgentState,
     ) {
         if let Some(label) = agent_display {
-            self.agent_id = Some(label.to_ascii_lowercase());
+            let id = label.to_ascii_lowercase();
+            self.switch_tracker_profile(&id);
+            self.agent_id = Some(id);
             self.agent_display = Some(label.to_string());
-            self.locked_agent_title = title.map(ToOwned::to_owned);
+            self.session_id = None;
+            self.session_title = title.map(ToOwned::to_owned);
+            self.prompt_fallback_title = None;
             self.active_command = None;
+            self.agent_started_at = Some(SystemTime::now());
         } else {
             self.agent_id = None;
             self.agent_display = None;
-            self.locked_agent_title = None;
+            self.session_id = None;
+            self.session_title = None;
+            self.prompt_fallback_title = None;
             self.active_command = title.map(ToOwned::to_owned);
+            self.agent_started_at = None;
         }
         self.tracker.set_state(state);
     }
@@ -540,14 +659,17 @@ impl PaneActivityAnalyzer {
 
         if self.agent_id.is_none() {
             if let Some((id, display, inline_prompt)) = match_agent_command(trimmed) {
+                self.switch_tracker_profile(id);
                 self.agent_id = Some(id.to_string());
                 self.agent_display = Some(display.to_string());
-                self.locked_agent_title = inline_prompt;
-                self.conversation_id = None;
+                self.session_id = None;
+                self.session_title = None;
+                self.prompt_fallback_title = inline_prompt;
                 self.active_command = None;
+                self.agent_started_at = Some(SystemTime::now());
                 self.recent_user_prompts.clear();
                 self.last_prompt_at = Some(Instant::now());
-                if let Some(t) = self.locked_agent_title.clone() {
+                if let Some(t) = self.prompt_fallback_title.clone() {
                     self.record_recent_prompt(&t);
                 }
                 self.tracker.set_state(AgentState::Running);
@@ -575,11 +697,23 @@ impl PaneActivityAnalyzer {
             return;
         }
 
+        if matches!(lower.as_str(), "/new" | "/clear" | "/resume")
+            || lower.starts_with("/resume ")
+        {
+            self.session_id = None;
+            self.session_title = None;
+            self.prompt_fallback_title = None;
+            self.recent_user_prompts.clear();
+            self.agent_started_at = Some(SystemTime::now());
+            self.tracker.set_state(AgentState::Idle);
+            return;
+        }
+
         self.last_prompt_at = Some(Instant::now());
         if let Some(title) = extract_task_title(trimmed) {
             self.record_recent_prompt(&title);
-            if self.locked_agent_title.is_none() {
-                self.locked_agent_title = Some(title);
+            if self.prompt_fallback_title.is_none() && self.session_title.is_none() {
+                self.prompt_fallback_title = Some(title);
             }
         }
         self.tracker.set_state(AgentState::Running);
@@ -617,43 +751,81 @@ impl PaneActivityAnalyzer {
 
     pub fn on_hook_event(
         &mut self,
+        agent_id: &str,
         event_name: &str,
         conversation_id: Option<&str>,
         last_user_input: Option<&str>,
         termination_reason: Option<&str>,
         fully_idle: Option<bool>,
     ) {
-        self.agent_id = Some("agy".to_string());
-        self.agent_display = Some("agy".to_string());
+        let normalized_agent = agent_id.trim().to_ascii_lowercase();
+        let effective_agent = if normalized_agent.is_empty() {
+            "agy"
+        } else {
+            normalized_agent.as_str()
+        };
+
+        if self.agent_id.as_deref() != Some(effective_agent) {
+            self.switch_tracker_profile(effective_agent);
+            self.agent_id = Some(effective_agent.to_string());
+            self.agent_display = Some(agent_display_name(effective_agent));
+            self.session_id = None;
+            self.session_title = None;
+            self.prompt_fallback_title = None;
+            self.recent_user_prompts.clear();
+            self.agent_started_at = Some(SystemTime::now());
+        }
         self.active_command = None;
 
         if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
-            if self.conversation_id.as_deref() != Some(cid) {
-                self.conversation_id = Some(cid.to_string());
-                self.locked_agent_title = None;
+            if self.session_id.as_deref() != Some(cid) {
+                self.session_id = Some(cid.to_string());
+                self.session_title = None;
+                self.prompt_fallback_title = None;
+                self.recent_user_prompts.clear();
             }
         }
 
         if let Some(prompt) = last_user_input {
             if let Some(title) = extract_task_title(prompt) {
                 self.record_recent_prompt(&title);
-                if self.locked_agent_title.is_none() {
-                    self.locked_agent_title = Some(title);
+                if self.prompt_fallback_title.is_none() && self.session_title.is_none() {
+                    self.prompt_fallback_title = Some(title);
                 }
             }
         }
 
-        match event_name {
-            "SessionStart" => self.tracker.set_state(AgentState::Idle),
-            "PreInvocation" => self.tracker.set_state(AgentState::Running),
-            "Stop" => {
-                if termination_reason == Some("ERROR") {
-                    self.tracker.set_state(AgentState::Error);
-                } else if fully_idle != Some(false) {
-                    self.tracker.set_state(AgentState::Completed);
+        if effective_agent == "codex" {
+            match event_name {
+                "SessionStart" => self.tracker.set_state(AgentState::Idle),
+                "UserPromptSubmit" => self.tracker.set_state(AgentState::Running),
+                "PermissionRequest" => self.tracker.set_state(AgentState::WaitingApproval),
+                "Stop" => {
+                    let is_error = termination_reason.is_some_and(|r| {
+                        let rl = r.to_ascii_lowercase();
+                        rl == "error" || rl.contains("error") || rl.contains("fail")
+                    });
+                    if is_error {
+                        self.tracker.set_state(AgentState::Error);
+                    } else if fully_idle != Some(false) {
+                        self.tracker.set_state(AgentState::Completed);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
+        } else {
+            match event_name {
+                "SessionStart" => self.tracker.set_state(AgentState::Idle),
+                "PreInvocation" => self.tracker.set_state(AgentState::Running),
+                "Stop" => {
+                    if termination_reason == Some("ERROR") {
+                        self.tracker.set_state(AgentState::Error);
+                    } else if fully_idle != Some(false) {
+                        self.tracker.set_state(AgentState::Completed);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -664,9 +836,11 @@ impl PaneActivityAnalyzer {
     fn exit_agent_mode(&mut self) {
         self.agent_id = None;
         self.agent_display = None;
-        self.locked_agent_title = None;
-        self.conversation_id = None;
+        self.session_id = None;
+        self.session_title = None;
+        self.prompt_fallback_title = None;
         self.active_command = None;
+        self.agent_started_at = None;
         self.recent_user_prompts.clear();
         self.tracker.set_state(AgentState::Idle);
     }
@@ -763,7 +937,7 @@ mod tests {
         assert_eq!(extract_task_title("1, 2, 3"), None);
         assert_eq!(extract_task_title("   "), None);
 
-        let long = "这是一段非常非常长的测试标题用于验证超过四十八个字符时是否会正确截断并且不会破坏中文字符边界一二三四五六七八九十";
+        let long = "这是一段非常非常长的测试标题用于验证超过八十个字符时是否会正确截断并且不会破坏中文字符边界一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
         let truncated = extract_task_title(long).expect("truncated");
         assert!(truncated.ends_with('…'));
         assert!(truncated.chars().count() <= MAX_TITLE_CHARS + 1);
@@ -775,21 +949,21 @@ mod tests {
         a.on_user_text("agy\r");
         assert!(a.is_agent_active());
         assert_eq!(a.agent_label(), Some("agy"));
-        assert_eq!(a.suggested_title(), Some("agy"));
+        assert_eq!(a.suggested_title(), None);
         assert_eq!(a.state(), AgentState::Running);
 
         // Slash-only command and short confirmation do not lock the title.
         a.on_user_text("/compact\r");
-        assert_eq!(a.suggested_title(), Some("agy"));
+        assert_eq!(a.suggested_title(), None);
         a.on_user_text("确认\r");
-        assert_eq!(a.suggested_title(), Some("agy"));
+        assert_eq!(a.suggested_title(), None);
 
-        // First meaningful prompt locks the title.
+        // First meaningful prompt sets placeholder title.
         a.on_user_text("/grill-me 左侧工具区交互优化\r");
         assert_eq!(a.suggested_title(), Some("左侧工具区交互优化"));
         assert!(a.matches_recent_prompt("左侧工具区交互优化"));
 
-        // Subsequent follow-up prompts do not overwrite the locked title.
+        // Subsequent follow-up prompts do not overwrite the placeholder title.
         a.on_user_text("顺便修复另一个小问题\r");
         assert_eq!(a.suggested_title(), Some("左侧工具区交互优化"));
         assert!(a.matches_recent_prompt("顺便修复另一个小问题"));
@@ -802,7 +976,7 @@ mod tests {
         assert!(a.is_agent_active());
         assert_eq!(a.suggested_title(), Some("Refactor sidebar cards"));
 
-        // Returning to PowerShell prompt exits agent mode and clears locked title.
+        // Returning to PowerShell prompt exits agent mode and clears title.
         a.on_pty_output(b"\x1b[32mPS C:\\Projects\\aeterm>\x1b[0m", &[]);
         assert!(!a.is_agent_active());
         assert_eq!(a.suggested_title(), None);
@@ -840,12 +1014,13 @@ mod tests {
     #[test]
     fn analyzer_hook_events_transition_states_and_reset_title_on_new_conversation() {
         let mut a = PaneActivityAnalyzer::new();
-        a.on_hook_event("SessionStart", Some("conv-a"), None, None, None);
+        a.on_hook_event("agy", "SessionStart", Some("conv-a"), None, None, None);
         assert!(a.is_agent_active());
         assert_eq!(a.conversation_id(), Some("conv-a"));
         assert_eq!(a.state(), AgentState::Idle);
 
         a.on_hook_event(
+            "agy",
             "PreInvocation",
             Some("conv-a"),
             Some("Fix IME cursor alignment"),
@@ -855,14 +1030,15 @@ mod tests {
         assert_eq!(a.state(), AgentState::Running);
         assert_eq!(a.suggested_title(), Some("Fix IME cursor alignment"));
 
-        a.on_hook_event("Stop", Some("conv-a"), None, Some("NO_TOOL_CALL"), Some(true));
+        a.on_hook_event("agy", "Stop", Some("conv-a"), None, Some("NO_TOOL_CALL"), Some(true));
         assert_eq!(a.state(), AgentState::Completed);
 
-        a.on_hook_event("Stop", Some("conv-a"), None, Some("ERROR"), Some(true));
+        a.on_hook_event("agy", "Stop", Some("conv-a"), None, Some("ERROR"), Some(true));
         assert_eq!(a.state(), AgentState::Error);
 
-        // New conversation resets locked title and captures the new conversation's prompt.
+        // New conversation resets title and captures the new conversation's prompt.
         a.on_hook_event(
+            "agy",
             "PreInvocation",
             Some("conv-b"),
             Some("Redesign sidebar navigation"),
@@ -872,5 +1048,103 @@ mod tests {
         assert_eq!(a.conversation_id(), Some("conv-b"));
         assert_eq!(a.suggested_title(), Some("Redesign sidebar navigation"));
         assert_eq!(a.state(), AgentState::Running);
+    }
+
+    #[test]
+    fn codex_hook_drives_title_and_status_and_switch_resets_stale_title() {
+        let mut a = PaneActivityAnalyzer::new();
+        a.on_user_text("codex.ps1 resume\r");
+        assert!(a.is_agent_active());
+        assert_eq!(a.agent_id(), Some("codex"));
+        assert_eq!(a.agent_label(), Some("Codex"));
+        // Subcommand `resume` must never become the fallback title.
+        assert_eq!(a.suggested_title(), None);
+
+        a.on_hook_event(
+            "codex",
+            "SessionStart",
+            Some("thr-1"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(a.session_id(), Some("thr-1"));
+        assert_eq!(a.state(), AgentState::Idle);
+
+        a.on_hook_event(
+            "codex",
+            "UserPromptSubmit",
+            Some("thr-1"),
+            Some("Refactor auth flow"),
+            None,
+            None,
+        );
+        assert_eq!(a.state(), AgentState::Running);
+        assert_eq!(a.suggested_title(), Some("Refactor auth flow"));
+
+        // Authoritative metadata title overrides prompt fallback and tracks renames.
+        a.set_session_title(Some("Auth middleware refactor".into()));
+        assert_eq!(a.suggested_title(), Some("Auth middleware refactor"));
+        a.set_session_title(Some("Renamed auth refactor".into()));
+        assert_eq!(a.suggested_title(), Some("Renamed auth refactor"));
+
+        a.on_hook_event("codex", "PermissionRequest", Some("thr-1"), None, None, None);
+        assert_eq!(a.state(), AgentState::WaitingApproval);
+
+        a.on_hook_event("codex", "Stop", Some("thr-1"), None, None, Some(true));
+        assert_eq!(a.state(), AgentState::Completed);
+
+        // Switching thread resets stale session title immediately.
+        a.on_hook_event("codex", "SessionStart", Some("thr-2"), None, None, None);
+        assert_eq!(a.session_id(), Some("thr-2"));
+        assert_eq!(a.session_title(), None);
+        assert_eq!(a.suggested_title(), None);
+    }
+
+    #[test]
+    fn resume_and_new_clear_previous_session_title() {
+        let mut a = PaneActivityAnalyzer::new();
+        a.on_hook_event("agy", "PreInvocation", Some("conv-1"), Some("Old task"), None, None);
+        a.set_session_title(Some("Old generated title".into()));
+        assert_eq!(a.suggested_title(), Some("Old generated title"));
+
+        a.on_user_text("/new\r");
+        assert!(a.is_agent_active());
+        assert_eq!(a.session_id(), None);
+        assert_eq!(a.session_title(), None);
+        assert_eq!(a.suggested_title(), None);
+        assert_eq!(a.state(), AgentState::Idle);
+
+        a.on_hook_event("agy", "PreInvocation", Some("conv-2"), Some("Task 2"), None, None);
+        a.set_session_title(Some("Title 2".into()));
+        assert_eq!(a.suggested_title(), Some("Title 2"));
+
+        a.on_user_text("/resume conv-9\r");
+        assert!(a.is_agent_active());
+        assert_eq!(a.session_id(), None);
+        assert_eq!(a.session_title(), None);
+        assert_eq!(a.suggested_title(), None);
+    }
+
+    #[test]
+    fn agy_session_title_overrides_prompt_fallback_and_tracks_rename() {
+        let mut a = PaneActivityAnalyzer::new();
+        a.on_user_text("agy\r");
+        a.on_user_text("/grill-me 调试复制问题\r");
+        assert_eq!(a.suggested_title(), Some("调试复制问题"));
+        a.bind_session_id("conv-1".into());
+        a.set_session_title(Some("Debug copy issue".into()));
+        assert_eq!(a.suggested_title(), Some("Debug copy issue"));
+        a.set_session_title(Some("修复终端复制".into()));
+        assert_eq!(a.suggested_title(), Some("修复终端复制"));
+    }
+
+    #[test]
+    fn suggested_title_does_not_shadow_osc_when_no_title_yet() {
+        let mut a = PaneActivityAnalyzer::new();
+        a.on_user_text("codex\r");
+        assert!(a.is_agent_active());
+        assert_eq!(a.suggested_title(), None);
+        assert_eq!(a.agent_label(), Some("Codex"));
     }
 }

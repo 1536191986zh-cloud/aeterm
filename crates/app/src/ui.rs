@@ -2,8 +2,8 @@ use crate::i18n;
 use crate::icons;
 use aeterm_agent_watch::AgentState;
 use aeterm_core::{
-    sanitize_dir_path, BackdropMode, CursorStyleConfig, LanguageConfig, Rect, ShellKind,
-    ShellProfile, TabId, ThemeConfig, UiLocale, Workspace,
+    sanitize_dir_path, BackdropMode, CursorStyleConfig, HookInstallStatus, LanguageConfig, Rect,
+    ShellKind, ShellProfile, TabId, ThemeConfig, UiLocale, Workspace,
 };
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
@@ -30,6 +30,7 @@ pub struct TabDisplayMeta {
     pub agent_state: AgentState,
     pub unread_attention: bool,
     pub exited: bool,
+    pub can_rename: bool,
     pub has_custom_title: bool,
 }
 
@@ -103,6 +104,8 @@ pub enum UiAction {
     },
     InstallAgyHook,
     UninstallAgyHook,
+    InstallCodexHook,
+    UninstallCodexHook,
     BrowseWorkspaceDir,
     CreateWorkspace {
         name: String,
@@ -407,7 +410,8 @@ pub struct UiFrameInput<'a> {
     pub cursor_blink: bool,
     pub has_selection: bool,
     pub copy_on_select: bool,
-    pub agy_hook_installed: bool,
+    pub agy_hook_status: HookInstallStatus,
+    pub codex_hook_status: HookInstallStatus,
     pub language: LanguageConfig,
     pub locale: UiLocale,
 }
@@ -1031,6 +1035,8 @@ pub fn draw_chrome(
                                                     let exited = meta.is_some_and(|m| m.exited);
                                                     let is_agent =
                                                         meta.is_some_and(|m| m.is_agent);
+                                                    let can_rename =
+                                                        meta.is_none_or(|m| m.can_rename);
                                                     let has_custom =
                                                         meta.is_some_and(|m| m.has_custom_title);
 
@@ -1072,14 +1078,14 @@ pub fn draw_chrome(
                                                         state.dragging_sidebar_tab
                                                             == Some((ws_idx, t_idx));
 
-                                                    let is_renaming_tab = state
-                                                        .renaming_tab
-                                                        .as_ref()
-                                                        .is_some_and(|r| {
-                                                            r.ws_idx == ws_idx
-                                                                && r.tab_idx == t_idx
-                                                                && r.in_sidebar
-                                                        });
+                                                    let is_renaming_tab = can_rename
+                                                        && state.renaming_tab.as_ref().is_some_and(
+                                                            |r| {
+                                                                r.ws_idx == ws_idx
+                                                                    && r.tab_idx == t_idx
+                                                                    && r.in_sidebar
+                                                            },
+                                                        );
 
                                                     let row_resp = ui.interact(
                                                         main_card_rect,
@@ -1324,6 +1330,7 @@ pub fn draw_chrome(
                                                         );
                                                     } else if row_resp.double_clicked()
                                                         && !is_renaming_tab
+                                                        && can_rename
                                                     {
                                                         state.renaming_tab = Some(RenameTabState {
                                                             ws_idx,
@@ -1342,8 +1349,21 @@ pub fn draw_chrome(
                                                         );
                                                     }
 
-                                                    let tab_title_owned =
-                                                        tab.display_title().to_string();
+                                                    let row_resp = if !is_renaming_tab
+                                                        && state.dragging_sidebar_tab.is_none()
+                                                    {
+                                                        if subtitle_text.is_empty() {
+                                                            row_resp.on_hover_text(title_text)
+                                                        } else {
+                                                            row_resp.on_hover_text(format!(
+                                                                "{title_text}\n{subtitle_text}"
+                                                            ))
+                                                        }
+                                                    } else {
+                                                        row_resp
+                                                    };
+
+                                                    let tab_title_owned = title_text.to_string();
                                                     row_resp.context_menu(|ui| {
                                                         show_tab_context_menu(
                                                             ui,
@@ -1351,6 +1371,7 @@ pub fn draw_chrome(
                                                             t_idx,
                                                             ws.tabs.len(),
                                                             &tab_title_owned,
+                                                            can_rename,
                                                             has_custom,
                                                             true,
                                                             tr,
@@ -1698,6 +1719,8 @@ pub fn draw_chrome(
                                             .unwrap_or(AgentState::Idle);
                                         let tab_unread =
                                             meta.is_some_and(|m| m.unread_attention);
+                                        let tab_can_rename =
+                                            meta.is_none_or(|m| m.can_rename);
                                         let tab_has_custom =
                                             meta.is_some_and(|m| m.has_custom_title);
                                         let icon_col = if tab_exited {
@@ -1772,14 +1795,22 @@ pub fn draw_chrome(
                                             egui::pos2(tab_rect.min.x + 26.0, tab_rect.min.y + 3.0),
                                             egui::pos2(title_right, tab_rect.max.y - 3.0),
                                         );
-                                        let is_renaming = state
-                                            .renaming_tab
-                                            .as_ref()
-                                            .is_some_and(|r| {
+                                        let is_renaming = tab_can_rename
+                                            && state.renaming_tab.as_ref().is_some_and(|r| {
                                                 r.ws_idx == input.active_workspace
                                                     && r.tab_idx == idx
                                                     && !r.in_sidebar
                                             });
+                                        let full_tab_title = {
+                                            let base_title = meta
+                                                .map(|m| m.display_title.as_str())
+                                                .unwrap_or_else(|| tab.display_title());
+                                            if tab_exited {
+                                                format!("{base_title} · {}", tr.tab_exited)
+                                            } else {
+                                                base_title.to_string()
+                                            }
+                                        };
                                         if is_renaming {
                                             if let Some(ref mut r) = state.renaming_tab {
                                                 match draw_inline_rename(
@@ -1805,19 +1836,11 @@ pub fn draw_chrome(
                                                 }
                                             }
                                         } else {
-                                            let base_title = meta
-                                                .map(|m| m.display_title.as_str())
-                                                .unwrap_or_else(|| tab.display_title());
-                                            let raw_title = if tab_exited {
-                                                format!("{base_title} · {}", tr.tab_exited)
-                                            } else {
-                                                base_title.to_string()
-                                            };
                                             let t_font = egui::FontId::proportional(12.2);
                                             let max_w = (title_right - title_rect.min.x).max(20.0);
                                             let clipped = truncate_to_width(
                                                 ui.painter(),
-                                                &raw_title,
+                                                &full_tab_title,
                                                 t_font.clone(),
                                                 max_w,
                                             );
@@ -1842,7 +1865,10 @@ pub fn draw_chrome(
 
                                         if close_clicked || resp.middle_clicked() {
                                             actions.push(UiAction::CloseTab(idx));
-                                        } else if resp.double_clicked() && !is_renaming {
+                                        } else if resp.double_clicked()
+                                            && !is_renaming
+                                            && tab_can_rename
+                                        {
                                             state.renaming_tab = Some(RenameTabState {
                                                 ws_idx: input.active_workspace,
                                                 tab_idx: idx,
@@ -1854,7 +1880,16 @@ pub fn draw_chrome(
                                             actions.push(UiAction::SelectTab(idx));
                                         }
 
-                                        let tab_title_owned = tab.display_title().to_string();
+                                        let resp = if !is_renaming && state.dragging_tab.is_none() {
+                                            resp.on_hover_text(&full_tab_title)
+                                        } else {
+                                            resp
+                                        };
+
+                                        let tab_title_owned = meta
+                                            .map(|m| m.display_title.as_str())
+                                            .unwrap_or_else(|| tab.display_title())
+                                            .to_string();
                                         resp.context_menu(|ui| {
                                             show_tab_context_menu(
                                                 ui,
@@ -1862,6 +1897,7 @@ pub fn draw_chrome(
                                                 idx,
                                                 ws.tabs.len(),
                                                 &tab_title_owned,
+                                                tab_can_rename,
                                                 tab_has_custom,
                                                 false,
                                                 tr,
@@ -3097,101 +3133,37 @@ pub fn draw_chrome(
                                                 actions.push(UiAction::ToggleRestoreSnapshot);
                                             }
 
-                                            ui.add_space(16.0);
+                                            ui.add_space(14.0);
                                             ui.label(
-                                                RichText::new(tr.settings_agy_section)
+                                                RichText::new(tr.settings_agent_section)
                                                     .size(10.0)
                                                     .strong()
                                                     .color(p.text_muted),
                                             );
                                             ui.add_space(6.0);
-                                            Frame::NONE
-                                                .fill(p.surface_card)
-                                                .stroke(Stroke::new(1.0, p.border_subtle))
-                                                .corner_radius(CornerRadius::same(9))
-                                                .inner_margin(Margin::symmetric(12, 10))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    ui.vertical(|ui| {
-                                                        ui.label(
-                                                            RichText::new(tr.settings_agy_title)
-                                                                .size(12.6)
-                                                                .color(p.text_primary),
-                                                        );
-                                                        ui.add_space(2.0);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(tr.settings_agy_sub)
-                                                                    .size(10.8)
-                                                                    .color(p.text_muted),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                        ui.add_space(8.0);
-                                                        ui.horizontal(|ui| {
-                                                            let (badge_txt, badge_col) =
-                                                                if input.agy_hook_installed {
-                                                                    (
-                                                                        tr.settings_agy_installed_badge,
-                                                                        p.toast_fg,
-                                                                    )
-                                                                } else {
-                                                                    (
-                                                                        tr.settings_agy_not_installed_badge,
-                                                                        p.text_secondary,
-                                                                    )
-                                                                };
-                                                            ui.label(
-                                                                RichText::new(badge_txt)
-                                                                    .size(10.8)
-                                                                    .color(badge_col),
-                                                            );
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(
-                                                                    Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    if input.agy_hook_installed {
-                                                                        if ui
-                                                                            .add(
-                                                                                egui::Button::new(
-                                                                                    tr.settings_agy_uninstall,
-                                                                                )
-                                                                                .min_size(Vec2::new(
-                                                                                    104.0, 28.0,
-                                                                                )),
-                                                                            )
-                                                                            .clicked()
-                                                                        {
-                                                                            actions.push(
-                                                                                UiAction::UninstallAgyHook,
-                                                                            );
-                                                                        }
-                                                                    } else if ui
-                                                                        .add(
-                                                                            egui::Button::new(
-                                                                                RichText::new(
-                                                                                    tr.settings_agy_install,
-                                                                                )
-                                                                                .color(Color32::WHITE),
-                                                                            )
-                                                                            .fill(p.accent)
-                                                                            .stroke(Stroke::NONE)
-                                                                            .min_size(Vec2::new(
-                                                                                112.0, 28.0,
-                                                                            )),
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        actions.push(
-                                                                            UiAction::InstallAgyHook,
-                                                                        );
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                    });
-                                                });
+                                            draw_agent_hook_row(
+                                                ui,
+                                                tr.settings_agy_title,
+                                                tr.settings_agy_sub,
+                                                input.agy_hook_status,
+                                                UiAction::InstallAgyHook,
+                                                UiAction::UninstallAgyHook,
+                                                tr,
+                                                &p,
+                                                &mut actions,
+                                            );
+                                            ui.add_space(8.0);
+                                            draw_agent_hook_row(
+                                                ui,
+                                                tr.settings_codex_title,
+                                                tr.settings_codex_sub,
+                                                input.codex_hook_status,
+                                                UiAction::InstallCodexHook,
+                                                UiAction::UninstallCodexHook,
+                                                tr,
+                                                &p,
+                                                &mut actions,
+                                            );
                                         }
                                     });
                             },
@@ -4134,12 +4106,113 @@ fn linear_segmented<T: Copy + PartialEq>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_agent_hook_row(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    status: HookInstallStatus,
+    install_action: UiAction,
+    uninstall_action: UiAction,
+    tr: &i18n::Strings,
+    p: &FluentPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    Frame::NONE
+        .fill(p.surface_card)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(12.4).color(p.text_primary));
+                    let (badge_txt, badge_col) = match status {
+                        HookInstallStatus::Installed => {
+                            (tr.settings_hook_installed_badge, p.toast_fg)
+                        }
+                        HookInstallStatus::OutdatedPath => (
+                            tr.settings_hook_outdated_badge,
+                            Color32::from_rgb(238, 179, 72),
+                        ),
+                        HookInstallStatus::NotInstalled => {
+                            (tr.settings_hook_not_installed_badge, p.text_secondary)
+                        }
+                    };
+                    ui.label(RichText::new(badge_txt).size(10.5).color(badge_col));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match status {
+                            HookInstallStatus::Installed => {
+                                if ui
+                                    .add(
+                                        egui::Button::new(tr.settings_hook_uninstall)
+                                            .min_size(Vec2::new(72.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(uninstall_action);
+                                }
+                            }
+                            HookInstallStatus::OutdatedPath => {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(tr.settings_hook_update)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(p.accent)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(Vec2::new(82.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(install_action);
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(tr.settings_hook_uninstall)
+                                            .min_size(Vec2::new(60.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(uninstall_action);
+                                }
+                            }
+                            HookInstallStatus::NotInstalled => {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(tr.settings_hook_install)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(p.accent)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(Vec2::new(98.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(install_action);
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(subtitle).size(10.4).color(p.text_muted)).wrap(),
+                );
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_tab_context_menu(
     ui: &mut Ui,
     ws_idx: usize,
     idx: usize,
     tab_count: usize,
     current_title: &str,
+    can_rename: bool,
     has_custom_title: bool,
     in_sidebar: bool,
     tr: &i18n::Strings,
@@ -4161,23 +4234,25 @@ fn show_tab_context_menu(
         });
         ui.close();
     }
-    if ui.button(tr.tab_rename).clicked() {
-        state.renaming_tab = Some(RenameTabState {
-            ws_idx,
-            tab_idx: idx,
-            buf: current_title.to_string(),
-            in_sidebar,
-            focus_pending: true,
-        });
-        ui.close();
-    }
-    if has_custom_title && ui.button(tr.tab_reset_auto_title).clicked() {
-        actions.push(UiAction::RenameTabInWorkspace {
-            ws_idx,
-            tab_idx: idx,
-            title: None,
-        });
-        ui.close();
+    if can_rename {
+        if ui.button(tr.tab_rename).clicked() {
+            state.renaming_tab = Some(RenameTabState {
+                ws_idx,
+                tab_idx: idx,
+                buf: current_title.to_string(),
+                in_sidebar,
+                focus_pending: true,
+            });
+            ui.close();
+        }
+        if has_custom_title && ui.button(tr.tab_reset_auto_title).clicked() {
+            actions.push(UiAction::RenameTabInWorkspace {
+                ws_idx,
+                tab_idx: idx,
+                title: None,
+            });
+            ui.close();
+        }
     }
     ui.separator();
     if ui.button(tr.tab_close).clicked() {
@@ -4444,6 +4519,7 @@ mod tests {
                         agent_state: AgentState::Idle,
                         unread_attention: false,
                         exited: false,
+                        can_rename: true,
                         has_custom_title: t.custom_title.is_some(),
                     })
                     .collect()
@@ -4481,7 +4557,8 @@ mod tests {
                     cursor_blink: true,
                     has_selection: false,
                     copy_on_select: false,
-                    agy_hook_installed: false,
+                    agy_hook_status: HookInstallStatus::NotInstalled,
+                    codex_hook_status: HookInstallStatus::NotInstalled,
                     language: LanguageConfig::Auto,
                     locale: UiLocale::EnUs,
                 },

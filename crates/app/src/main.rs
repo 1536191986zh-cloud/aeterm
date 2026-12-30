@@ -39,8 +39,17 @@ fn parse_args() -> LaunchOptions {
 }
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args().skip(1).any(|a| a == "--agy-hook") {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.iter().any(|a| a == "--agy-hook") {
         aeterm_core::handle_cli_agy_hook();
+        return Ok(());
+    }
+    if cli_args.iter().any(|a| a == "--codex-hook") {
+        let ev = cli_args
+            .windows(2)
+            .find(|w| w[0] == "--event")
+            .map(|w| w[1].clone());
+        aeterm_core::handle_cli_codex_hook(ev);
         return Ok(());
     }
 
