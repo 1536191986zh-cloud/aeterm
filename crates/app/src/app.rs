@@ -1,19 +1,21 @@
 use crate::i18n;
 use crate::ime::{ImeOwner, TerminalImeState};
 use crate::ui::{
-    apply_egui_theme, configure_egui_fonts, draw_chrome, PaletteCmd, SettingsTab,
+    apply_egui_theme, configure_egui_fonts, draw_chrome, PaletteCmd, SettingsTab, TabDisplayMeta,
     TabSwitcherState, UiAction, UiFrameInput, UiState,
 };
 use crate::win11::apply_win11_backdrop;
+use aeterm_agent_watch::{AgentState, PaneActivityAnalyzer};
 use aeterm_core::snapshot::SingleWorkspaceSnapshot;
 use aeterm_core::{
-    default_shell, discover_shells, encode_key, encode_mouse_sgr, encode_paste,
-    infer_workspace_name, load_snapshot, sanitize_dir_path, save_snapshot, AppConfig,
-    ConfigManager, CursorShapeSnapshot, CursorStyleConfig, HoveredLink, KeyInput, LanguageConfig,
-    LinkTarget, LocalConPtyProvider, Modifiers, PaneId, PaneSnapshot, Rect, SearchMatch,
-    SessionConfig, SessionEvent, SessionEventCallback, SessionId, SessionProvider, ShellKind,
-    ShellProfile, Tab, TabId, TabSnapshot, TerminalSession, ThemeConfig, UiLocale, Workspace,
-    WorkspaceSnapshot,
+    agy_hooks_json_path, default_hook_events_dir, default_shell, discover_shells, encode_key,
+    encode_mouse_sgr, encode_paste, infer_workspace_name, install_agy_hook, is_agy_hook_installed,
+    load_snapshot, poll_hook_events, sanitize_dir_path, save_snapshot, uninstall_agy_hook,
+    AppConfig, ConfigManager, CursorShapeSnapshot, CursorStyleConfig, HoveredLink, KeyInput,
+    LanguageConfig, LinkTarget, LocalConPtyProvider, Modifiers, PaneId, PaneSnapshot, Rect,
+    SearchMatch, SessionConfig, SessionEvent, SessionEventCallback, SessionId, SessionProvider,
+    ShellKind, ShellProfile, Tab, TabId, TabSnapshot, TerminalSession, ThemeConfig, UiLocale,
+    Workspace, WorkspaceSnapshot, AETERM_HOOK_DIR_ENV, AETERM_PANE_ID_ENV,
 };
 use aeterm_render::{PaneRenderInput, TerminalRenderer};
 use alacritty_terminal::index::Side;
@@ -40,6 +42,8 @@ const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(420);
 const MULTI_CLICK_DIST: f32 = 6.0;
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
+const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const RUNNING_PULSE_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Default)]
 pub struct LaunchOptions {
@@ -66,6 +70,9 @@ struct PaneRuntime {
     shell_name: String,
     shell_kind: ShellKind,
     terminal: Arc<TerminalSession>,
+    activity: PaneActivityAnalyzer,
+    unread_attention: bool,
+    last_state: AgentState,
     last_cols: usize,
     last_rows: usize,
     last_history_size: usize,
@@ -136,6 +143,9 @@ pub struct AetermApp {
     egui_wants_pointer: bool,
     hovered_link: Option<HoveredLink>,
     initialized_viewport_once: bool,
+    hook_events_dir: PathBuf,
+    last_activity_poll: Instant,
+    agy_hook_installed: bool,
 }
 
 impl AetermApp {
@@ -188,6 +198,10 @@ impl AetermApp {
             }
         }
 
+        let hook_events_dir = default_hook_events_dir();
+        let agy_hook_installed =
+            agy_hooks_json_path().is_some_and(|p| is_agy_hook_installed(&p));
+
         Self {
             proxy,
             opts,
@@ -224,6 +238,9 @@ impl AetermApp {
             egui_wants_pointer: false,
             hovered_link: None,
             initialized_viewport_once: false,
+            hook_events_dir,
+            last_activity_poll: Instant::now(),
+            agy_hook_installed,
         }
     }
 
@@ -257,16 +274,53 @@ impl AetermApp {
         let shell = default_shell(&self.shells, self.config.general.default_shell.as_deref());
         let pane_id = self.spawn_pane(shell.clone(), cwd.clone(), &[], 120, 32);
         if self.opts.demo_sample {
-            if let Some(rt) = self.panes.get(&pane_id) {
+            if let Some(rt) = self.panes.get_mut(&pane_id) {
                 inject_demo_sample(&rt.terminal);
+                rt.activity.set_demo_state(
+                    Some("agy"),
+                    Some("左侧工具区交互优化"),
+                    AgentState::Running,
+                );
+                rt.last_state = AgentState::Running;
             }
-            // Add a second demo tab so the connected Win11 tab strip is easy to inspect.
-            let second_shell = default_shell(&self.shells, Some("cmd"));
-            let second_pane = self.spawn_pane(second_shell.clone(), cwd.clone(), &[], 120, 32);
-            let mut ws = Workspace::new(name, cwd, Tab::new(shell.name, pane_id));
-            ws.push_tab(Tab::new(second_shell.name, second_pane));
-            ws.select_tab(0);
-            self.workspaces.push(ws);
+            let done_pane = self.spawn_pane(shell.clone(), cwd.clone(), &[], 120, 32);
+            if let Some(rt) = self.panes.get_mut(&done_pane) {
+                rt.activity.set_demo_state(
+                    Some("agy"),
+                    Some("修复 IME 预编辑光标"),
+                    AgentState::Completed,
+                );
+                rt.last_state = AgentState::Completed;
+                rt.unread_attention = true;
+            }
+            let idle_pane = self.spawn_pane(shell.clone(), cwd.clone(), &[], 120, 32);
+            let mut ws1 = Workspace::new(name, cwd.clone(), Tab::new("左侧工具区交互优化", pane_id));
+            ws1.push_tab(Tab::new("修复 IME 预编辑光标", done_pane));
+            ws1.push_tab(Tab::new(shell.name.clone(), idle_pane));
+            ws1.select_tab(0);
+            self.workspaces.push(ws1);
+
+            let ws2_dir = PathBuf::from(r"C:\Projects\api-server");
+            let ws2_wait_pane = self.spawn_pane(shell.clone(), ws2_dir.clone(), &[], 120, 32);
+            if let Some(rt) = self.panes.get_mut(&ws2_wait_pane) {
+                rt.activity.set_demo_state(
+                    Some("agy"),
+                    Some("重构登录鉴权中间件"),
+                    AgentState::WaitingApproval,
+                );
+                rt.last_state = AgentState::WaitingApproval;
+                rt.unread_attention = true;
+            }
+            let ws2_cmd_pane = self.spawn_pane(shell.clone(), ws2_dir.clone(), &[], 120, 32);
+            if let Some(rt) = self.panes.get_mut(&ws2_cmd_pane) {
+                rt.activity
+                    .set_demo_state(None, Some("cargo test"), AgentState::Idle);
+            }
+            let mut ws2 =
+                Workspace::new("api-server", ws2_dir, Tab::new("重构登录鉴权中间件", ws2_wait_pane));
+            ws2.push_tab(Tab::new("cargo test", ws2_cmd_pane));
+            ws2.select_tab(0);
+            self.workspaces.push(ws2);
         } else {
             let tab = Tab::new(shell.name, pane_id);
             self.workspaces.push(Workspace::new(name, cwd, tab));
@@ -299,13 +353,15 @@ impl AetermApp {
             }
             if !tabs.is_empty() {
                 let active_tab = ws_snap.active_tab.min(tabs.len() - 1);
-                self.workspaces.push(Workspace::from_parts(
+                let mut ws = Workspace::from_parts(
                     ws_snap.id,
                     ws_snap.name,
                     ws_snap.root_dir,
                     tabs,
                     active_tab,
-                ));
+                );
+                ws.collapsed = ws_snap.collapsed;
+                self.workspaces.push(ws);
             }
         }
         if !self.workspaces.is_empty() {
@@ -356,6 +412,12 @@ impl AetermApp {
             let mut cfg = SessionConfig::new(&shell.program, cols as u16, rows as u16);
             cfg.args = shell.args.clone();
             cfg.cwd = Some(cwd);
+            cfg.env
+                .push((AETERM_PANE_ID_ENV.to_string(), pane_id.0.to_string()));
+            cfg.env.push((
+                AETERM_HOOK_DIR_ENV.to_string(),
+                self.hook_events_dir.to_string_lossy().to_string(),
+            ));
 
             let ev_proxy = self.proxy.clone();
             let cb: SessionEventCallback = Arc::new(move |sid, event| match event {
@@ -388,6 +450,9 @@ impl AetermApp {
                 shell_name: shell.name,
                 shell_kind: shell.kind,
                 terminal,
+                activity: PaneActivityAnalyzer::new(),
+                unread_attention: false,
+                last_state: AgentState::Idle,
                 last_cols: cols,
                 last_rows: rows,
                 last_history_size: 0,
@@ -410,6 +475,7 @@ impl AetermApp {
                     name: ws.name.clone(),
                     root_dir: ws.root_dir.clone(),
                     active_tab: ws.active_tab,
+                    collapsed: ws.collapsed,
                     tabs: ws
                         .tabs
                         .iter()
@@ -488,18 +554,146 @@ impl AetermApp {
         }
     }
 
+    fn clear_active_pane_attention(&mut self) {
+        if let Some(pid) = self.active_pane_id() {
+            if let Some(rt) = self.panes.get_mut(&pid) {
+                rt.unread_attention = false;
+            }
+        }
+    }
+
+    fn update_pane_attention(&mut self, pid: PaneId) {
+        let active_pane = self.active_pane_id();
+        if let Some(rt) = self.panes.get_mut(&pid) {
+            let new_state = rt.activity.state();
+            if new_state != rt.last_state {
+                let needs_attention = matches!(
+                    new_state,
+                    AgentState::Completed | AgentState::WaitingApproval | AgentState::Error
+                );
+                if needs_attention && Some(pid) != active_pane {
+                    rt.unread_attention = true;
+                }
+                rt.last_state = new_state;
+            }
+        }
+    }
+
+    fn poll_agent_activity(&mut self) {
+        if self.opts.demo_sample {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_activity_poll) < ACTIVITY_POLL_INTERVAL {
+            return;
+        }
+        self.last_activity_poll = now;
+
+        let active_pane = self.active_pane_id();
+        let events = poll_hook_events(&self.hook_events_dir);
+        for ev in events {
+            let target = self.match_hook_event_pane(&ev, active_pane);
+            if let Some(pid) = target {
+                if let Some(rt) = self.panes.get_mut(&pid) {
+                    rt.activity.on_hook_event(
+                        &ev.hook_event_name,
+                        ev.conversation_id.as_deref(),
+                        ev.last_user_input.as_deref(),
+                        ev.termination_reason.as_deref(),
+                        ev.fully_idle,
+                    );
+                }
+                self.update_pane_attention(pid);
+            }
+        }
+
+        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        for pid in pane_ids {
+            if let Some(rt) = self.panes.get_mut(&pid) {
+                rt.activity.tick(now);
+            }
+            self.update_pane_attention(pid);
+        }
+    }
+
+    fn match_hook_event_pane(
+        &self,
+        ev: &aeterm_core::AgyHookEvent,
+        active_pane: Option<PaneId>,
+    ) -> Option<PaneId> {
+        if let Some(ref raw_id) = ev.pane_id {
+            if let Ok(uuid) = raw_id.parse() {
+                let pid = PaneId(uuid);
+                if self.panes.contains_key(&pid) {
+                    return Some(pid);
+                }
+            }
+        }
+
+        if let Some(ref cid) = ev.conversation_id {
+            if let Some((&pid, _)) = self
+                .panes
+                .iter()
+                .find(|(_, rt)| rt.activity.conversation_id() == Some(cid.as_str()))
+            {
+                return Some(pid);
+            }
+        }
+
+        let ev_cwd = ev.cwd.as_deref().map(normalize_dir_key);
+        if let Some(ref target_cwd) = ev_cwd {
+            if let Some(prompt) = ev.last_user_input.as_deref() {
+                if let Some((&pid, _)) = self.panes.iter().find(|(_, rt)| {
+                    rt.activity.is_agent_active()
+                        && normalize_dir_key(&rt.terminal.cwd().to_string_lossy()) == *target_cwd
+                        && rt.activity.matches_recent_prompt(prompt)
+                }) {
+                    return Some(pid);
+                }
+            }
+
+            if let Some(apid) = active_pane {
+                if let Some(rt) = self.panes.get(&apid) {
+                    if rt.activity.is_agent_active()
+                        && normalize_dir_key(&rt.terminal.cwd().to_string_lossy()) == *target_cwd
+                    {
+                        return Some(apid);
+                    }
+                }
+            }
+
+            if let Some((&pid, _)) = self.panes.iter().find(|(_, rt)| {
+                rt.activity.is_agent_active()
+                    && normalize_dir_key(&rt.terminal.cwd().to_string_lossy()) == *target_cwd
+            }) {
+                return Some(pid);
+            }
+        }
+
+        None
+    }
+
     fn new_tab(&mut self, shell_id: Option<String>) {
-        if self.active_workspace >= self.workspaces.len() {
+        self.new_tab_in_workspace(self.active_workspace, shell_id);
+    }
+
+    fn new_tab_in_workspace(&mut self, ws_idx: usize, shell_id: Option<String>) {
+        if ws_idx >= self.workspaces.len() {
             return;
         }
         self.cancel_terminal_ime();
-        let ws = &self.workspaces[self.active_workspace];
-        let cwd = self
-            .active_pane_id()
-            .and_then(|pid| self.panes.get(&pid))
-            .map(|rt| rt.terminal.cwd())
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| ws.root_dir.clone());
+        let cwd = {
+            let ws = &self.workspaces[ws_idx];
+            if ws_idx == self.active_workspace {
+                self.active_pane_id()
+                    .and_then(|pid| self.panes.get(&pid))
+                    .map(|rt| rt.terminal.cwd())
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| ws.root_dir.clone())
+            } else {
+                ws.root_dir.clone()
+            }
+        };
         let shell = default_shell(
             &self.shells,
             shell_id
@@ -508,16 +702,19 @@ impl AetermApp {
         );
         let pane_id = self.spawn_pane(shell.clone(), cwd, &[], 100, 30);
         let tab = Tab::new(shell.name, pane_id);
-        if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
+        self.active_workspace = ws_idx;
+        if let Some(ws) = self.workspaces.get_mut(ws_idx) {
+            ws.collapsed = false;
             ws.push_tab(tab);
         }
+        self.clear_active_pane_attention();
         self.ui_state.tab_switcher = None;
         self.save_current_snapshot();
     }
 
-    fn duplicate_tab(&mut self, idx: usize) {
+    fn duplicate_tab_in_workspace(&mut self, ws_idx: usize, idx: usize) {
         let (shell_id, cwd) = {
-            let Some(ws) = self.workspaces.get(self.active_workspace) else {
+            let Some(ws) = self.workspaces.get(ws_idx) else {
                 return;
             };
             let Some(tab) = ws.tabs.get(idx) else {
@@ -539,20 +736,45 @@ impl AetermApp {
         );
         let pane_id = self.spawn_pane(shell.clone(), cwd, &[], 100, 30);
         let tab = Tab::new(shell.name, pane_id);
-        if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
+        self.active_workspace = ws_idx;
+        if let Some(ws) = self.workspaces.get_mut(ws_idx) {
+            ws.collapsed = false;
             ws.insert_tab(idx + 1, tab);
         }
+        self.clear_active_pane_attention();
         self.ui_state.tab_switcher = None;
         self.save_current_snapshot();
     }
 
     fn select_tab(&mut self, idx: usize) {
-        let changed = self
+        self.select_workspace_tab(self.active_workspace, idx);
+    }
+
+    fn select_workspace_tab(&mut self, ws_idx: usize, tab_idx: usize) {
+        if ws_idx >= self.workspaces.len() {
+            return;
+        }
+        let ws_changed = ws_idx != self.active_workspace;
+        let tab_changed = self
             .workspaces
-            .get_mut(self.active_workspace)
-            .is_some_and(|ws| ws.select_tab(idx));
-        if changed {
+            .get_mut(ws_idx)
+            .is_some_and(|ws| {
+                let changed = ws.select_tab(tab_idx);
+                if changed {
+                    ws.collapsed = false;
+                }
+                changed
+            });
+        if ws_changed || tab_changed {
             self.cancel_terminal_ime();
+            self.active_workspace = ws_idx;
+            self.clear_active_pane_attention();
+            if ws_changed {
+                self.ui_state.tab_switcher = None;
+                self.ui_state.renaming_tab = None;
+                self.ui_state.dragging_tab = None;
+                self.ui_state.dragging_sidebar_tab = None;
+            }
             if self.ui_state.show_find {
                 self.refresh_search(
                     self.ui_state.find_query.clone(),
@@ -581,10 +803,11 @@ impl AetermApp {
         self.clear_transient_pane_state(removed_pane);
         self.kill_and_remove_pane(removed_pane);
 
+        self.ui_state.renaming_tab = None;
+        self.ui_state.dragging_sidebar_tab = None;
         if ws_idx == self.active_workspace {
             self.cancel_terminal_ime();
             self.ui_state.tab_switcher = None;
-            self.ui_state.renaming_tab = None;
             self.ui_state.dragging_tab = None;
         }
 
@@ -604,9 +827,9 @@ impl AetermApp {
         self.save_current_snapshot();
     }
 
-    fn close_other_tabs(&mut self, keep_idx: usize) {
+    fn close_other_tabs_in_workspace(&mut self, ws_idx: usize, keep_idx: usize) {
         let removed_panes: Vec<PaneId> = {
-            let Some(ws) = self.workspaces.get_mut(self.active_workspace) else {
+            let Some(ws) = self.workspaces.get_mut(ws_idx) else {
                 return;
             };
             if keep_idx >= ws.tabs.len() {
@@ -628,12 +851,13 @@ impl AetermApp {
         self.ui_state.tab_switcher = None;
         self.ui_state.renaming_tab = None;
         self.ui_state.dragging_tab = None;
+        self.ui_state.dragging_sidebar_tab = None;
         self.save_current_snapshot();
     }
 
-    fn close_tabs_to_right(&mut self, idx: usize) {
+    fn close_tabs_to_right_in_workspace(&mut self, ws_idx: usize, idx: usize) {
         let removed_panes: Vec<PaneId> = {
-            let Some(ws) = self.workspaces.get_mut(self.active_workspace) else {
+            let Some(ws) = self.workspaces.get_mut(ws_idx) else {
                 return;
             };
             if idx + 1 >= ws.tabs.len() {
@@ -666,13 +890,14 @@ impl AetermApp {
         self.ui_state.tab_switcher = None;
         self.ui_state.renaming_tab = None;
         self.ui_state.dragging_tab = None;
+        self.ui_state.dragging_sidebar_tab = None;
         self.save_current_snapshot();
     }
 
-    fn move_tab(&mut self, from: usize, to: usize) {
+    fn move_tab_in_workspace(&mut self, ws_idx: usize, from: usize, to: usize) {
         let moved = self
             .workspaces
-            .get_mut(self.active_workspace)
+            .get_mut(ws_idx)
             .is_some_and(|ws| ws.move_tab(from, to));
         if moved {
             self.save_current_snapshot();
@@ -736,6 +961,7 @@ impl AetermApp {
                 .is_some_and(|ws| ws.select_tab_by_id(tid));
             if changed {
                 self.cancel_terminal_ime();
+                self.clear_active_pane_attention();
                 if self.ui_state.show_find {
                     self.refresh_search(
                         self.ui_state.find_query.clone(),
@@ -852,7 +1078,7 @@ impl AetermApp {
                     .get(self.active_workspace)
                     .map(|w| w.active_tab)
                 {
-                    self.duplicate_tab(idx);
+                    self.duplicate_tab_in_workspace(self.active_workspace, idx);
                 }
             }
             PaletteCmd::CloseTab => {
@@ -939,13 +1165,102 @@ impl AetermApp {
                     }
                 }
                 UiAction::SelectWorkspace(idx) => {
-                    if idx < self.workspaces.len() && idx != self.active_workspace {
-                        self.cancel_terminal_ime();
-                        self.active_workspace = idx;
-                        self.ui_state.tab_switcher = None;
-                        self.ui_state.renaming_tab = None;
-                        self.ui_state.dragging_tab = None;
+                    if idx < self.workspaces.len() {
+                        let changed = idx != self.active_workspace;
+                        let was_collapsed = self.workspaces[idx].collapsed;
+                        if changed {
+                            self.cancel_terminal_ime();
+                            self.active_workspace = idx;
+                            self.ui_state.tab_switcher = None;
+                            self.ui_state.renaming_tab = None;
+                            self.ui_state.dragging_tab = None;
+                            self.ui_state.dragging_sidebar_tab = None;
+                        }
+                        if was_collapsed {
+                            self.workspaces[idx].collapsed = false;
+                        }
+                        if changed || was_collapsed {
+                            self.clear_active_pane_attention();
+                            self.save_current_snapshot();
+                        }
+                    }
+                }
+                UiAction::ToggleWorkspaceCollapsed(idx) => {
+                    if let Some(ws) = self.workspaces.get_mut(idx) {
+                        ws.collapsed = !ws.collapsed;
                         self.save_current_snapshot();
+                    }
+                }
+                UiAction::SelectWorkspaceTab { ws_idx, tab_idx } => {
+                    self.select_workspace_tab(ws_idx, tab_idx);
+                }
+                UiAction::NewTabInWorkspace { ws_idx, shell_id } => {
+                    self.new_tab_in_workspace(ws_idx, shell_id);
+                }
+                UiAction::CloseTabInWorkspace { ws_idx, tab_idx } => {
+                    self.close_tab_in_workspace(ws_idx, tab_idx);
+                }
+                UiAction::DuplicateTabInWorkspace { ws_idx, tab_idx } => {
+                    self.duplicate_tab_in_workspace(ws_idx, tab_idx);
+                }
+                UiAction::CloseOtherTabsInWorkspace { ws_idx, keep_idx } => {
+                    self.close_other_tabs_in_workspace(ws_idx, keep_idx);
+                }
+                UiAction::CloseTabsToRightInWorkspace { ws_idx, idx } => {
+                    self.close_tabs_to_right_in_workspace(ws_idx, idx);
+                }
+                UiAction::MoveTabInWorkspace { ws_idx, from, to } => {
+                    self.move_tab_in_workspace(ws_idx, from, to);
+                }
+                UiAction::RenameTabInWorkspace {
+                    ws_idx,
+                    tab_idx,
+                    title,
+                } => {
+                    if let Some(ws) = self.workspaces.get_mut(ws_idx) {
+                        if let Some(tab) = ws.tabs.get_mut(tab_idx) {
+                            tab.custom_title = title;
+                            self.save_current_snapshot();
+                        }
+                    }
+                }
+                UiAction::InstallAgyHook => {
+                    let tr = i18n::strings(self.current_locale());
+                    let res = (|| -> anyhow::Result<()> {
+                        let hooks_path = agy_hooks_json_path()
+                            .ok_or_else(|| anyhow::anyhow!("cannot locate home directory"))?;
+                        let exe = std::env::current_exe()?;
+                        install_agy_hook(&hooks_path, &exe)
+                    })();
+                    match res {
+                        Ok(()) => {
+                            self.agy_hook_installed = true;
+                            self.ui_state.set_toast(tr.toast_agy_hook_installed);
+                        }
+                        Err(err) => {
+                            warn!(%err, "Failed to install agy hook");
+                            self.ui_state
+                                .set_error_toast(format!("{}: {err}", tr.toast_agy_hook_failed));
+                        }
+                    }
+                }
+                UiAction::UninstallAgyHook => {
+                    let tr = i18n::strings(self.current_locale());
+                    let res = (|| -> anyhow::Result<()> {
+                        let hooks_path = agy_hooks_json_path()
+                            .ok_or_else(|| anyhow::anyhow!("cannot locate home directory"))?;
+                        uninstall_agy_hook(&hooks_path)
+                    })();
+                    match res {
+                        Ok(()) => {
+                            self.agy_hook_installed = false;
+                            self.ui_state.set_toast(tr.toast_agy_hook_uninstalled);
+                        }
+                        Err(err) => {
+                            warn!(%err, "Failed to uninstall agy hook");
+                            self.ui_state
+                                .set_error_toast(format!("{}: {err}", tr.toast_agy_hook_failed));
+                        }
                     }
                 }
                 UiAction::BrowseWorkspaceDir => {
@@ -1044,17 +1359,8 @@ impl AetermApp {
                 }
                 UiAction::SelectTab(idx) => self.select_tab(idx),
                 UiAction::CloseTab(idx) => self.close_tab(idx),
-                UiAction::DuplicateTab(idx) => self.duplicate_tab(idx),
-                UiAction::CloseOtherTabs(idx) => self.close_other_tabs(idx),
-                UiAction::CloseTabsToRight(idx) => self.close_tabs_to_right(idx),
-                UiAction::MoveTab { from, to } => self.move_tab(from, to),
-                UiAction::RenameTab { idx, title } => {
-                    if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
-                        if let Some(tab) = ws.tabs.get_mut(idx) {
-                            tab.custom_title = title;
-                            self.save_current_snapshot();
-                        }
-                    }
+                UiAction::MoveTab { from, to } => {
+                    self.move_tab_in_workspace(self.active_workspace, from, to)
                 }
                 UiAction::NewTab(shell_id) => self.new_tab(shell_id),
                 UiAction::CommitTabSwitcher(tid) => self.commit_tab_switcher(Some(tid)),
@@ -1341,11 +1647,12 @@ impl AetermApp {
         let Some(pid) = self.active_pane_id() else {
             return;
         };
-        let Some(rt) = self.panes.get(&pid) else {
+        let Some(rt) = self.panes.get_mut(&pid) else {
             return;
         };
         let bytes = encode_paste(&text, rt.terminal.mode());
         let _ = self.pty.write(rt.session_id, &bytes);
+        rt.activity.on_user_text(&text);
         self.reset_cursor_blink();
     }
 
@@ -1456,22 +1763,108 @@ impl AetermApp {
     }
 
     fn sync_tab_titles(&mut self) {
-        if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
+        for ws in &mut self.workspaces {
             for tab in &mut ws.tabs {
                 if tab.custom_title.is_some() {
                     continue;
                 }
                 if let Some(rt) = self.panes.get(&tab.pane_id) {
                     let live = rt.terminal.title();
-                    if !live.is_empty() {
-                        let friendly = friendly_tab_title(&live, &rt.shell_name);
-                        if tab.title != friendly {
-                            tab.title = friendly;
-                        }
+                    let next = rt
+                        .activity
+                        .suggested_title()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| meaningful_osc_title(&live))
+                        .or_else(|| rt.activity.agent_label().map(ToOwned::to_owned))
+                        .unwrap_or_else(|| rt.shell_name.clone());
+                    if !next.is_empty() && tab.title != next {
+                        tab.title = next;
                     }
                 }
             }
         }
+    }
+
+    fn build_workspace_tabs_meta(&self, tr: &i18n::Strings) -> Vec<Vec<TabDisplayMeta>> {
+        self.workspaces
+            .iter()
+            .map(|ws| {
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for tab in &ws.tabs {
+                    *counts.entry(tab.display_title().to_string()).or_insert(0) += 1;
+                }
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                ws.tabs
+                    .iter()
+                    .map(|tab| {
+                        let base = tab.display_title().to_string();
+                        let total = counts.get(&base).copied().unwrap_or(1);
+                        let occ = {
+                            let e = seen.entry(base.clone()).or_insert(0);
+                            *e += 1;
+                            *e
+                        };
+                        let display_title = if total > 1 && occ > 1 {
+                            format!("{base} #{occ}")
+                        } else {
+                            base.clone()
+                        };
+
+                        let (shell_kind, is_agent, agent_state, unread_attention, exited, subtitle) =
+                            if let Some(rt) = self.panes.get(&tab.pane_id) {
+                                let shell_short = short_shell_label(rt.shell_kind);
+                                let state = rt.activity.state();
+                                let is_agent = rt.activity.is_agent_active();
+                                let sub = if rt.exited {
+                                    format!("{shell_short} · {}", tr.tab_exited)
+                                } else if is_agent {
+                                    let agent_lbl = rt.activity.agent_label().unwrap_or("agy");
+                                    format!("{agent_lbl} · {}", agent_state_label(state, tr))
+                                } else {
+                                    let dir_name = compact_dir_name(&rt.terminal.cwd());
+                                    if let Some(cmd) = rt.activity.active_command() {
+                                        if cmd != base {
+                                            format!("{shell_short} · {cmd}")
+                                        } else {
+                                            format!("{shell_short} · {dir_name}")
+                                        }
+                                    } else {
+                                        format!("{shell_short} · {dir_name}")
+                                    }
+                                };
+                                (
+                                    rt.shell_kind,
+                                    is_agent,
+                                    state,
+                                    rt.unread_attention,
+                                    rt.exited,
+                                    sub,
+                                )
+                            } else {
+                                (
+                                    ShellKind::Cmd,
+                                    false,
+                                    AgentState::Idle,
+                                    false,
+                                    false,
+                                    "cmd".to_string(),
+                                )
+                            };
+
+                        TabDisplayMeta {
+                            display_title,
+                            subtitle,
+                            shell_kind,
+                            is_agent,
+                            agent_state,
+                            unread_attention,
+                            exited,
+                            has_custom_title: tab.custom_title.is_some(),
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     fn configured_cursor_shape(&self) -> CursorShapeSnapshot {
@@ -1483,6 +1876,7 @@ impl AetermApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_agent_activity();
         self.sync_tab_titles();
 
         let (surface_size, scale) = match &self.gpu {
@@ -1513,21 +1907,11 @@ impl AetermApp {
             self.config_manager.config_path.to_string_lossy().to_string()
         };
 
-        let tab_meta: Vec<(ShellKind, bool)> = self
-            .workspaces
-            .get(self.active_workspace)
-            .map(|ws| {
-                ws.tabs
-                    .iter()
-                    .map(|t| {
-                        self.panes
-                            .get(&t.pane_id)
-                            .map(|rt| (rt.shell_kind, rt.exited))
-                            .unwrap_or((ShellKind::Cmd, false))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let active_locale = self.current_locale();
+        let active_language = self.config.general.language;
+        let tr = i18n::strings(active_locale);
+        let workspace_tabs_meta = self.build_workspace_tabs_meta(tr);
+        let agy_hook_installed = self.agy_hook_installed;
 
         let cursor_override = Some(self.configured_cursor_shape());
         let cursor_visible_now = if self.config.appearance.cursor_blink && self.window_focused {
@@ -1539,9 +1923,6 @@ impl AetermApp {
         let active_has_selection = active_pane
             .and_then(|pid| self.panes.get(&pid))
             .is_some_and(|rt| rt.terminal.has_selection());
-
-        let active_locale = self.current_locale();
-        let active_language = self.config.general.language;
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -1569,7 +1950,7 @@ impl AetermApp {
                     restore_snapshot: self.config.general.restore_snapshot,
                     maximized,
                     active_shell_kind,
-                    tab_meta: &tab_meta,
+                    workspace_tabs_meta: &workspace_tabs_meta,
                     active_cwd: &active_cwd_str,
                     active_display_offset: active_offset,
                     config_path: &config_path_str,
@@ -1584,6 +1965,7 @@ impl AetermApp {
                     cursor_blink: self.config.appearance.cursor_blink,
                     has_selection: active_has_selection,
                     copy_on_select: self.config.general.copy_on_select,
+                    agy_hook_installed,
                     language: active_language,
                     locale: active_locale,
                 },
@@ -1987,6 +2369,31 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             }
         }
 
+        if !self.panes.is_empty() && !self.opts.demo_sample {
+            let poll_due = self.last_activity_poll + ACTIVITY_POLL_INTERVAL;
+            if now >= poll_due {
+                self.poll_agent_activity();
+                if let Some(g) = &self.gpu {
+                    g.window.request_redraw();
+                }
+            } else {
+                next_deadline = Some(next_deadline.map_or(poll_due, |cur| cur.min(poll_due)));
+            }
+        }
+
+        let any_running = self
+            .panes
+            .values()
+            .any(|rt| rt.activity.state() == AgentState::Running);
+        let minimized = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.window.is_minimized().unwrap_or(false));
+        if any_running && !minimized {
+            let pulse_due = now + RUNNING_PULSE_INTERVAL;
+            next_deadline = Some(next_deadline.map_or(pulse_due, |cur| cur.min(pulse_due)));
+        }
+
         if let Some(deadline) = next_deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
@@ -1997,10 +2404,14 @@ impl ApplicationHandler<AppEvent> for AetermApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PtyOutput(sid, data) => {
-                if let Some(pid) = self.session_to_pane.get(&sid) {
-                    if let Some(rt) = self.panes.get(pid) {
+                let target_pid = self.session_to_pane.get(&sid).copied();
+                if let Some(pid) = target_pid {
+                    if let Some(rt) = self.panes.get_mut(&pid) {
                         rt.terminal.advance(&data);
+                        let oscs = rt.terminal.drain_osc_payloads();
+                        rt.activity.on_pty_output(&data, &oscs);
                     }
+                    self.update_pane_attention(pid);
                 }
                 self.reset_cursor_blink();
                 if let Some(g) = &self.gpu {
@@ -2209,10 +2620,11 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                             self.ime.clear();
                             if !text.is_empty() {
                                 if let Some(pid) = self.active_pane_id() {
-                                    if let Some(rt) = self.panes.get(&pid) {
+                                    if let Some(rt) = self.panes.get_mut(&pid) {
                                         rt.terminal.clear_selection();
                                         rt.terminal.scroll_to_bottom();
                                         let _ = self.pty.write(rt.session_id, text.as_bytes());
+                                        rt.activity.on_user_text(&text);
                                         self.reset_cursor_blink();
                                     }
                                 }
@@ -2510,7 +2922,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 let Some(pid) = self.active_pane_id() else {
                     return;
                 };
-                let Some(rt) = self.panes.get(&pid) else {
+                let Some(rt) = self.panes.get_mut(&pid) else {
                     return;
                 };
                 let mods = Modifiers {
@@ -2519,10 +2931,25 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     shift: self.modifiers.shift_key(),
                 };
                 if let Some(input) = map_winit_key(&key_ev.logical_key, mods) {
-                    if let Some(bytes) = encode_key(input, mods, rt.terminal.mode()) {
+                    if let Some(bytes) = encode_key(input.clone(), mods, rt.terminal.mode()) {
                         rt.terminal.clear_selection();
                         rt.terminal.scroll_to_bottom();
                         let _ = self.pty.write(rt.session_id, &bytes);
+                        match input {
+                            KeyInput::Enter => rt.activity.on_user_submit(),
+                            KeyInput::Backspace => rt.activity.on_user_backspace(),
+                            KeyInput::Char('c') | KeyInput::Char('u') if mods.ctrl => {
+                                rt.activity.on_user_cancel();
+                            }
+                            KeyInput::Char(ch) if !mods.ctrl && !mods.alt => {
+                                let mut buf = [0u8; 4];
+                                rt.activity.on_user_text(ch.encode_utf8(&mut buf));
+                            }
+                            KeyInput::Text(ref s) if !mods.ctrl && !mods.alt => {
+                                rt.activity.on_user_text(s);
+                            }
+                            _ => {}
+                        }
                         self.reset_cursor_blink();
                     }
                 }
@@ -2587,28 +3014,78 @@ fn write_clipboard_transient(text: &str) -> std::result::Result<(), String> {
     write_clipboard_with_retry(&mut cb, text)
 }
 
-fn friendly_tab_title(raw: &str, fallback_shell_name: &str) -> String {
+fn normalize_dir_key(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(['"', '\''])
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn short_shell_label(kind: ShellKind) -> &'static str {
+    match kind {
+        ShellKind::Pwsh => "pwsh",
+        ShellKind::WindowsPowerShell => "ps",
+        ShellKind::Cmd => "cmd",
+        ShellKind::GitBash => "bash",
+        ShellKind::Wsl => "wsl",
+        ShellKind::Custom => "sh",
+    }
+}
+
+fn agent_state_label(state: AgentState, tr: &i18n::Strings) -> &'static str {
+    match state {
+        AgentState::Running => tr.state_running,
+        AgentState::WaitingApproval => tr.state_waiting,
+        AgentState::Completed => tr.state_completed,
+        AgentState::Error => tr.state_error,
+        AgentState::Idle => tr.state_idle,
+    }
+}
+
+fn compact_dir_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let raw = path.to_string_lossy();
+            raw.trim_end_matches(['\\', '/']).to_string()
+        })
+}
+
+fn meaningful_osc_title(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return fallback_shell_name.to_string();
+        return None;
     }
     let lower = trimmed.to_ascii_lowercase();
     if (trimmed.contains('\\') || trimmed.contains('/')) && lower.ends_with(".exe") {
-        let exe = Path::new(trimmed)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(trimmed)
-            .to_ascii_lowercase();
-        return match exe.as_str() {
-            "pwsh.exe" => "PowerShell 7".to_string(),
-            "powershell.exe" => "Windows PowerShell".to_string(),
-            "cmd.exe" => "Command Prompt".to_string(),
-            "bash.exe" => "Git Bash".to_string(),
-            "wsl.exe" => "WSL".to_string(),
-            _ => fallback_shell_name.to_string(),
-        };
+        return None;
     }
-    trimmed.to_string()
+    if matches!(
+        lower.as_str(),
+        "powershell 7"
+            | "windows powershell"
+            | "command prompt"
+            | "git bash"
+            | "wsl"
+            | "pwsh"
+            | "pwsh.exe"
+            | "powershell.exe"
+            | "cmd.exe"
+            | "bash.exe"
+            | "wsl.exe"
+            | "administrator: windows powershell"
+            | "administrator: powershell 7"
+            | "administrator: command prompt"
+            | "管理员: windows powershell"
+            | "管理员: powershell 7"
+            | "管理员: 命令提示符"
+    ) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn map_winit_key(key: &Key, mods: Modifiers) -> Option<KeyInput> {

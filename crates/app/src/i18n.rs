@@ -3,13 +3,22 @@ use aeterm_core::UiLocale;
 pub struct Strings {
     // Sidebar
     pub workspaces: &'static str,
+    pub sidebar_new_workspace: &'static str,
+    pub sidebar_collapse_tooltip: &'static str,
+    pub sidebar_new_tab_tooltip: &'static str,
     pub commands: &'static str,
-    pub find: &'static str,
     pub settings: &'static str,
     pub menu_rename: &'static str,
     pub menu_new_terminal_here: &'static str,
     pub menu_open_in_explorer: &'static str,
     pub menu_remove_workspace: &'static str,
+
+    // Agent / terminal states
+    pub state_running: &'static str,
+    pub state_waiting: &'static str,
+    pub state_completed: &'static str,
+    pub state_error: &'static str,
+    pub state_idle: &'static str,
 
     // Topbar `+ ▾` dropdown
     pub profiles: &'static str,
@@ -20,6 +29,7 @@ pub struct Strings {
     pub tab_new: &'static str,
     pub tab_duplicate: &'static str,
     pub tab_rename: &'static str,
+    pub tab_reset_auto_title: &'static str,
     pub tab_close: &'static str,
     pub tab_close_others: &'static str,
     pub tab_close_right: &'static str,
@@ -60,6 +70,13 @@ pub struct Strings {
     pub toggle_copy_on_select_sub: &'static str,
     pub toggle_restore_snapshot_title: &'static str,
     pub toggle_restore_snapshot_sub: &'static str,
+    pub settings_agy_section: &'static str,
+    pub settings_agy_title: &'static str,
+    pub settings_agy_sub: &'static str,
+    pub settings_agy_install: &'static str,
+    pub settings_agy_uninstall: &'static str,
+    pub settings_agy_installed_badge: &'static str,
+    pub settings_agy_not_installed_badge: &'static str,
     pub save_config_btn: &'static str,
 
     // New Workspace modal
@@ -99,17 +116,28 @@ pub struct Strings {
     pub toast_save_failed: &'static str,
     pub toast_config_reloaded: &'static str,
     pub toast_language_updated: &'static str,
+    pub toast_agy_hook_installed: &'static str,
+    pub toast_agy_hook_uninstalled: &'static str,
+    pub toast_agy_hook_failed: &'static str,
 }
 
 static EN_US: Strings = Strings {
     workspaces: "WORKSPACES",
-    commands: "Commands",
-    find: "Find",
-    settings: "Settings",
+    sidebar_new_workspace: "New Workspace (Ctrl+Shift+N)",
+    sidebar_collapse_tooltip: "Hide Sidebar (Ctrl+B)",
+    sidebar_new_tab_tooltip: "New Terminal (right-click to pick shell)",
+    commands: "Commands (F2 / Ctrl+Shift+P)",
+    settings: "Settings (Ctrl+,)",
     menu_rename: "Rename",
     menu_new_terminal_here: "New Terminal Here",
     menu_open_in_explorer: "Open in Explorer",
     menu_remove_workspace: "Remove Workspace",
+
+    state_running: "Running",
+    state_waiting: "Needs approval",
+    state_completed: "Done",
+    state_error: "Error",
+    state_idle: "Idle",
 
     profiles: "PROFILES",
     menu_command_palette: "Command Palette   F2",
@@ -118,6 +146,7 @@ static EN_US: Strings = Strings {
     tab_new: "New Tab   Ctrl+Shift+T",
     tab_duplicate: "Duplicate Tab",
     tab_rename: "Rename",
+    tab_reset_auto_title: "Reset Auto Title",
     tab_close: "Close Tab   Ctrl+Shift+W",
     tab_close_others: "Close Other Tabs",
     tab_close_right: "Close Tabs to the Right",
@@ -155,6 +184,13 @@ static EN_US: Strings = Strings {
     toggle_copy_on_select_sub: "Automatically copy selected text on mouse release",
     toggle_restore_snapshot_title: "Restore session snapshot",
     toggle_restore_snapshot_sub: "Reopen workspaces and tabs when launching aeterm",
+    settings_agy_section: "ANTIGRAVITY (AGY) INTEGRATION",
+    settings_agy_title: "Sync agy session titles & status",
+    settings_agy_sub: "Manages only the aeterm-status entry in ~/.gemini/config/hooks.json",
+    settings_agy_install: "Install Hook",
+    settings_agy_uninstall: "Uninstall Hook",
+    settings_agy_installed_badge: "Installed",
+    settings_agy_not_installed_badge: "Not installed (zero-config active)",
     save_config_btn: "Save to config.toml",
 
     new_ws_title: "New Workspace",
@@ -190,17 +226,28 @@ static EN_US: Strings = Strings {
     toast_save_failed: "Save failed",
     toast_config_reloaded: "Config reloaded",
     toast_language_updated: "Language: English",
+    toast_agy_hook_installed: "agy hook installed",
+    toast_agy_hook_uninstalled: "agy hook removed",
+    toast_agy_hook_failed: "Failed to update agy hook",
 };
 
 static ZH_CN: Strings = Strings {
     workspaces: "工作区",
-    commands: "命令",
-    find: "查找",
-    settings: "设置",
+    sidebar_new_workspace: "新建工作区 (Ctrl+Shift+N)",
+    sidebar_collapse_tooltip: "收起侧边栏 (Ctrl+B)",
+    sidebar_new_tab_tooltip: "新建终端（右键选择 Shell）",
+    commands: "命令面板 (F2 / Ctrl+Shift+P)",
+    settings: "设置 (Ctrl+,)",
     menu_rename: "重命名",
     menu_new_terminal_here: "在此新建终端",
     menu_open_in_explorer: "在资源管理器中打开",
     menu_remove_workspace: "移除工作区",
+
+    state_running: "运行中",
+    state_waiting: "等待确认",
+    state_completed: "已完成",
+    state_error: "出错",
+    state_idle: "空闲",
 
     profiles: "配置档案",
     menu_command_palette: "命令面板   F2",
@@ -209,6 +256,7 @@ static ZH_CN: Strings = Strings {
     tab_new: "新建标签   Ctrl+Shift+T",
     tab_duplicate: "复制标签",
     tab_rename: "重命名",
+    tab_reset_auto_title: "恢复自动标题",
     tab_close: "关闭标签   Ctrl+Shift+W",
     tab_close_others: "关闭其他标签",
     tab_close_right: "关闭右侧标签",
@@ -246,6 +294,13 @@ static ZH_CN: Strings = Strings {
     toggle_copy_on_select_sub: "拖选松开鼠标后自动复制文本（保留高亮）",
     toggle_restore_snapshot_title: "恢复会话快照",
     toggle_restore_snapshot_sub: "启动 aeterm 时自动恢复上次的工作区与标签",
+    settings_agy_section: "ANTIGRAVITY (AGY) 联动",
+    settings_agy_title: "自动同步 agy 会话标题与状态",
+    settings_agy_sub: "在 ~/.gemini/config/hooks.json 中仅维护 aeterm-status 节点，不覆盖其他配置",
+    settings_agy_install: "一键安装 Hook",
+    settings_agy_uninstall: "卸载 Hook",
+    settings_agy_installed_badge: "已启用",
+    settings_agy_not_installed_badge: "未启用（使用零配置检测）",
     save_config_btn: "保存到 config.toml",
 
     new_ws_title: "新建工作区",
@@ -281,6 +336,9 @@ static ZH_CN: Strings = Strings {
     toast_save_failed: "保存失败",
     toast_config_reloaded: "配置已重载",
     toast_language_updated: "语言：简体中文",
+    toast_agy_hook_installed: "已安装 agy Hook",
+    toast_agy_hook_uninstalled: "已卸载 agy Hook",
+    toast_agy_hook_failed: "更新 agy Hook 失败",
 };
 
 pub fn strings(locale: UiLocale) -> &'static Strings {

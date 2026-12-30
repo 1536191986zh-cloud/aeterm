@@ -105,6 +105,7 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub mru_tabs: Vec<TabId>,
+    pub collapsed: bool,
 }
 
 impl Workspace {
@@ -117,6 +118,7 @@ impl Workspace {
             tabs: vec![initial_tab],
             active_tab: 0,
             mru_tabs,
+            collapsed: false,
         }
     }
 
@@ -148,6 +150,7 @@ impl Workspace {
             tabs,
             active_tab,
             mru_tabs,
+            collapsed: false,
         }
     }
 

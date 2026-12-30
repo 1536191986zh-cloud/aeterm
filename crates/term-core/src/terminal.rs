@@ -108,11 +108,14 @@ pub type PtyWriteFn = Arc<dyn Fn(Vec<u8>) + Send + Sync + 'static>;
 pub type WakeupFn = Arc<dyn Fn() + Send + Sync + 'static>;
 pub type ClipboardStoreFn = Arc<dyn Fn(String) + Send + Sync + 'static>;
 
+const MAX_QUEUED_OSC_PAYLOADS: usize = 32;
+
 #[derive(Clone)]
 struct TermSharedState {
     title: String,
     default_title: String,
     cwd: PathBuf,
+    osc_payloads: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -163,8 +166,9 @@ pub struct TerminalSession {
     osc_tail: Mutex<OscCwdScanner>,
 }
 
-/// Lightweight byte-stream scanner for OSC 9;9;<cwd> and OSC 7;file://... so live CWD
-/// stays synchronized even though `alacritty_terminal` drops unknown OSC codes.
+/// Lightweight byte-stream scanner for OSC 9;9;<cwd>, OSC 7;file://..., and agent
+/// signals (OSC 9 / 99 / 777;notify / 133) so live CWD and notifications stay synchronized
+/// even though `alacritty_terminal` drops unknown OSC codes.
 #[derive(Default)]
 struct OscCwdScanner {
     state: u8, // 0=normal, 1=saw ESC, 2=in OSC, 3=in OSC saw ESC
@@ -172,8 +176,9 @@ struct OscCwdScanner {
 }
 
 impl OscCwdScanner {
-    fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
-        let mut latest = None;
+    fn feed(&mut self, bytes: &[u8]) -> (Option<PathBuf>, Vec<String>) {
+        let mut latest_cwd = None;
+        let mut payloads = Vec::new();
         for &b in bytes {
             match self.state {
                 0 => {
@@ -191,9 +196,7 @@ impl OscCwdScanner {
                 }
                 2 => {
                     if b == 0x07 {
-                        if let Some(p) = parse_cwd_osc(&self.buf) {
-                            latest = Some(p);
-                        }
+                        self.dispatch_osc(&mut latest_cwd, &mut payloads);
                         self.buf.clear();
                         self.state = 0;
                     } else if b == 0x1b {
@@ -207,9 +210,7 @@ impl OscCwdScanner {
                 }
                 3 => {
                     if b == b'\\' {
-                        if let Some(p) = parse_cwd_osc(&self.buf) {
-                            latest = Some(p);
-                        }
+                        self.dispatch_osc(&mut latest_cwd, &mut payloads);
                         self.buf.clear();
                         self.state = 0;
                     } else {
@@ -220,7 +221,23 @@ impl OscCwdScanner {
                 _ => self.state = 0,
             }
         }
-        latest
+        (latest_cwd, payloads)
+    }
+
+    fn dispatch_osc(&self, latest_cwd: &mut Option<PathBuf>, payloads: &mut Vec<String>) {
+        if let Some(p) = parse_cwd_osc(&self.buf) {
+            *latest_cwd = Some(p);
+            return;
+        }
+        if let Ok(s) = std::str::from_utf8(&self.buf) {
+            let is_agent_signal = (s.starts_with("9;") && !s.starts_with("9;9;"))
+                || s.starts_with("99;")
+                || s.starts_with("777;notify;")
+                || s.starts_with("133;");
+            if is_agent_signal {
+                payloads.push(s.to_string());
+            }
+        }
     }
 }
 
@@ -284,6 +301,7 @@ impl TerminalSession {
             title: default_title.clone(),
             default_title,
             cwd,
+            osc_payloads: Vec::new(),
         }));
         let proxy = TermEventProxy {
             pty_write,
@@ -309,12 +327,32 @@ impl TerminalSession {
     }
 
     pub fn advance(&self, bytes: &[u8]) {
-        if let Some(new_cwd) = self.osc_tail.lock().feed(bytes) {
-            self.shared.lock().cwd = new_cwd;
+        let (new_cwd, payloads) = self.osc_tail.lock().feed(bytes);
+        if new_cwd.is_some() || !payloads.is_empty() {
+            let mut s = self.shared.lock();
+            if let Some(cwd) = new_cwd {
+                s.cwd = cwd;
+            }
+            if !payloads.is_empty() {
+                s.osc_payloads.extend(payloads);
+                if s.osc_payloads.len() > MAX_QUEUED_OSC_PAYLOADS {
+                    let drop_n = s.osc_payloads.len() - MAX_QUEUED_OSC_PAYLOADS;
+                    s.osc_payloads.drain(..drop_n);
+                }
+            }
         }
         let mut proc_guard = self.processor.lock();
         let mut term_guard = self.term.lock();
         proc_guard.advance(&mut *term_guard, bytes);
+    }
+
+    pub fn drain_osc_payloads(&self) -> Vec<String> {
+        let mut s = self.shared.lock();
+        if s.osc_payloads.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut s.osc_payloads)
+        }
     }
 
     /// Injects dim preview lines when restoring a workspace snapshot before live shell output.
@@ -799,11 +837,11 @@ mod tests {
         let mut scanner = OscCwdScanner::default();
         assert_eq!(
             scanner.feed(b"\x1b]9;9;C:\\Projects\\aeterm\x07"),
-            Some(PathBuf::from(r"C:\Projects\aeterm"))
+            (Some(PathBuf::from(r"C:\Projects\aeterm")), Vec::new())
         );
         assert_eq!(
             scanner.feed(b"\x1b]7;file://DESKTOP/C:/Users/demo%20user\x1b\\"),
-            Some(PathBuf::from(r"C:\Users\demo user"))
+            (Some(PathBuf::from(r"C:\Users\demo user")), Vec::new())
         );
     }
 
@@ -812,7 +850,24 @@ mod tests {
         let mut scanner = OscCwdScanner::default();
         assert_eq!(
             scanner.feed(b"\x1b]9;9;\"C:\\Projects\\aeterm\"\x07"),
-            Some(PathBuf::from(r"C:\Projects\aeterm"))
+            (Some(PathBuf::from(r"C:\Projects\aeterm")), Vec::new())
+        );
+    }
+
+    #[test]
+    fn osc_scanner_captures_agent_signals_alongside_cwd() {
+        let mut scanner = OscCwdScanner::default();
+        let stream = concat!(
+            "\x1b]9;9;C:\\Projects\\aeterm\x07",
+            "\x1b]9;Approval needed\x07",
+            "\x1b]133;C\x07",
+            "\x1b]133;D;0\x1b\\"
+        );
+        let (cwd, payloads) = scanner.feed(stream.as_bytes());
+        assert_eq!(cwd, Some(PathBuf::from(r"C:\Projects\aeterm")));
+        assert_eq!(
+            payloads,
+            vec!["9;Approval needed", "133;C", "133;D;0"]
         );
     }
 

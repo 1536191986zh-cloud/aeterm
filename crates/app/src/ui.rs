@@ -1,5 +1,6 @@
 use crate::i18n;
 use crate::icons;
+use aeterm_agent_watch::AgentState;
 use aeterm_core::{
     sanitize_dir_path, BackdropMode, CursorStyleConfig, LanguageConfig, Rect, ShellKind,
     ShellProfile, TabId, ThemeConfig, UiLocale, Workspace,
@@ -11,13 +12,26 @@ use egui::{
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const TOP_BAR_HEIGHT: f32 = 40.0;
 const CAPTION_BTN_WIDTH: f32 = 44.0;
 const PILL_HEIGHT: f32 = 28.0;
 const SIDEBAR_MIN_W: f32 = 180.0;
 const SIDEBAR_MAX_W: f32 = 360.0;
+const SIDEBAR_FOOTER_HEIGHT: f32 = 40.0;
+
+#[derive(Debug, Clone)]
+pub struct TabDisplayMeta {
+    pub display_title: String,
+    pub subtitle: String,
+    pub shell_kind: ShellKind,
+    pub is_agent: bool,
+    pub agent_state: AgentState,
+    pub unread_attention: bool,
+    pub exited: bool,
+    pub has_custom_title: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCmd {
@@ -52,6 +66,43 @@ pub enum UiAction {
     ResizeSidebar(f32),
     SaveSidebarWidth,
     SelectWorkspace(usize),
+    ToggleWorkspaceCollapsed(usize),
+    SelectWorkspaceTab {
+        ws_idx: usize,
+        tab_idx: usize,
+    },
+    NewTabInWorkspace {
+        ws_idx: usize,
+        shell_id: Option<String>,
+    },
+    CloseTabInWorkspace {
+        ws_idx: usize,
+        tab_idx: usize,
+    },
+    DuplicateTabInWorkspace {
+        ws_idx: usize,
+        tab_idx: usize,
+    },
+    CloseOtherTabsInWorkspace {
+        ws_idx: usize,
+        keep_idx: usize,
+    },
+    CloseTabsToRightInWorkspace {
+        ws_idx: usize,
+        idx: usize,
+    },
+    MoveTabInWorkspace {
+        ws_idx: usize,
+        from: usize,
+        to: usize,
+    },
+    RenameTabInWorkspace {
+        ws_idx: usize,
+        tab_idx: usize,
+        title: Option<String>,
+    },
+    InstallAgyHook,
+    UninstallAgyHook,
     BrowseWorkspaceDir,
     CreateWorkspace {
         name: String,
@@ -66,16 +117,9 @@ pub enum UiAction {
     OpenInExplorer(PathBuf),
     SelectTab(usize),
     CloseTab(usize),
-    DuplicateTab(usize),
-    CloseOtherTabs(usize),
-    CloseTabsToRight(usize),
     MoveTab {
         from: usize,
         to: usize,
-    },
-    RenameTab {
-        idx: usize,
-        title: Option<String>,
     },
     NewTab(Option<String>),
     CommitTabSwitcher(TabId),
@@ -258,11 +302,12 @@ pub struct UiState {
     pub new_ws_name_edited: bool,
     pub new_ws_dir: String,
     pub new_ws_error: Option<String>,
-    /// `(tab_index, edit_buffer, in_sidebar)`
-    pub renaming_tab: Option<(usize, String, bool)>,
+    /// `(ws_idx, tab_idx, edit_buffer, in_sidebar)`
+    pub renaming_tab: Option<(usize, usize, String, bool)>,
     pub renaming_ws: Option<(usize, String)>,
     pub tab_switcher: Option<TabSwitcherState>,
     pub dragging_tab: Option<usize>,
+    pub dragging_sidebar_tab: Option<(usize, usize)>,
     pub resizing_sidebar: bool,
     pub show_find: bool,
     pub find_focus_pending: bool,
@@ -324,8 +369,8 @@ pub struct UiFrameInput<'a> {
     pub restore_snapshot: bool,
     pub maximized: bool,
     pub active_shell_kind: ShellKind,
-    /// Per-tab `(shell_kind, exited)` for the active workspace.
-    pub tab_meta: &'a [(ShellKind, bool)],
+    /// Per-workspace, per-tab presentation metadata computed by `app.rs`.
+    pub workspace_tabs_meta: &'a [Vec<TabDisplayMeta>],
     pub active_cwd: &'a str,
     pub active_display_offset: usize,
     pub config_path: &'a str,
@@ -340,6 +385,7 @@ pub struct UiFrameInput<'a> {
     pub cursor_blink: bool,
     pub has_selection: bool,
     pub copy_on_select: bool,
+    pub agy_hook_installed: bool,
     pub language: LanguageConfig,
     pub locale: UiLocale,
 }
@@ -520,18 +566,14 @@ pub fn draw_chrome(
                     p.text_primary,
                 );
 
-                // Collapse sidebar & New Workspace buttons (right-aligned)
+                // Collapse sidebar button (right-aligned) — New Workspace moved to single-row footer
                 let collapse_rect = egui::Rect::from_center_size(
                     egui::pos2(hdr_rect.max.x - 20.0, hdr_rect.center().y),
                     Vec2::splat(26.0),
                 );
-                let new_ws_rect = egui::Rect::from_center_size(
-                    egui::pos2(hdr_rect.max.x - 48.0, hdr_rect.center().y),
-                    Vec2::splat(26.0),
-                );
                 let drag_rect = egui::Rect::from_min_max(
                     egui::pos2(hdr_rect.min.x + 86.0, hdr_rect.min.y),
-                    egui::pos2(new_ws_rect.min.x - 4.0, hdr_rect.max.y),
+                    egui::pos2(collapse_rect.min.x - 4.0, hdr_rect.max.y),
                 );
                 let drag_resp = ui.interact(
                     drag_rect,
@@ -542,36 +584,6 @@ pub fn draw_chrome(
                     actions.push(UiAction::WindowToggleMaximize);
                 } else if drag_resp.drag_started() {
                     actions.push(UiAction::WindowDrag);
-                }
-
-                let nws_hov = hdr_hover.is_some_and(|pt| new_ws_rect.contains(pt));
-                let nws_resp = ui.interact(
-                    new_ws_rect,
-                    Id::unique("sidebar_new_ws_btn"),
-                    Sense::click(),
-                );
-                if nws_hov {
-                    ui.painter()
-                        .rect_filled(new_ws_rect, CornerRadius::same(6), p.surface_card_hover);
-                }
-                icons::draw_plus(
-                    ui.painter(),
-                    new_ws_rect.center(),
-                    if nws_hov { p.text_primary } else { p.text_muted },
-                    4.2,
-                );
-                if nws_resp
-                    .on_hover_text("New workspace (Ctrl+Shift+N)")
-                    .clicked()
-                {
-                    state.show_new_workspace = true;
-                    state.new_ws_focus_pending = true;
-                    state.new_ws_name.clear();
-                    state.new_ws_name_edited = false;
-                    state.new_ws_error = None;
-                    state.new_ws_dir = sanitize_dir_path(input.active_cwd)
-                        .to_string_lossy()
-                        .to_string();
                 }
 
                 let col_hov = hdr_hover.is_some_and(|pt| collapse_rect.contains(pt));
@@ -591,15 +603,14 @@ pub fn draw_chrome(
                     true,
                 );
                 if col_resp
-                    .on_hover_text("Hide sidebar (Ctrl+B)")
+                    .on_hover_text(tr.sidebar_collapse_tooltip)
                     .clicked()
                 {
                     actions.push(UiAction::ToggleSidebar);
                 }
 
-                // Body + Footer
-                let footer_h = 78.0;
-                let body_h = (ui.available_height() - footer_h).max(60.0);
+                // Body + sleek single-row Footer
+                let body_h = (ui.available_height() - SIDEBAR_FOOTER_HEIGHT).max(60.0);
 
                 ui.allocate_ui_with_layout(
                     Vec2::new(full_sb.width(), body_h),
@@ -607,14 +618,14 @@ pub fn draw_chrome(
                     |ui| {
                         Frame::NONE
                             .inner_margin(Margin {
-                                left: 10,
-                                right: 10,
-                                top: 12,
+                                left: 8,
+                                right: 8,
+                                top: 10,
                                 bottom: 6,
                             })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(tr.workspaces)
                                             .size(10.0)
@@ -629,217 +640,324 @@ pub fn draw_chrome(
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let sb_hover = ctx.pointer_hover_pos();
-                                        for (idx, ws) in input.workspaces.iter().enumerate() {
-                                            let is_active = idx == input.active_workspace;
-                                            let mut add_tab_clicked = false;
-                                            let card_resp = Frame::NONE
-                                                .fill(if is_active {
-                                                    p.surface_card_hover
-                                                } else {
-                                                    Color32::TRANSPARENT
-                                                })
-                                                .stroke(if is_active {
-                                                    Stroke::new(1.0, p.border_subtle)
-                                                } else {
-                                                    Stroke::NONE
-                                                })
-                                                .corner_radius(CornerRadius::same(8))
-                                                .inner_margin(Margin {
-                                                    left: 11,
-                                                    right: 8,
-                                                    top: 8,
-                                                    bottom: 8,
-                                                })
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    let is_renaming = state
-                                                        .renaming_ws
-                                                        .as_ref()
-                                                        .is_some_and(|(i, _)| *i == idx);
-                                                    if is_renaming {
-                                                        if let Some((_, ref mut buf)) =
-                                                            state.renaming_ws
-                                                        {
-                                                            let te = ui.add(
-                                                                egui::TextEdit::singleline(buf)
-                                                                    .desired_width(
-                                                                        ui.available_width(),
-                                                                    ),
-                                                            );
-                                                            te.request_focus();
-                                                            if ui.input(|i| {
-                                                                i.key_pressed(Key::Enter)
-                                                            }) {
-                                                                let name = buf.trim().to_string();
-                                                                if !name.is_empty() {
-                                                                    actions.push(
-                                                                        UiAction::RenameWorkspace {
-                                                                            idx,
-                                                                            name,
-                                                                        },
-                                                                    );
-                                                                }
-                                                                state.renaming_ws = None;
-                                                            } else if ui.input(|i| {
-                                                                i.key_pressed(Key::Escape)
-                                                            }) || te.lost_focus()
-                                                            {
-                                                                state.renaming_ws = None;
-                                                            }
-                                                        }
-                                                    } else {
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                                            let (fr, _) = ui.allocate_exact_size(
-                                                                Vec2::splat(13.0),
-                                                                Sense::hover(),
-                                                            );
-                                                            icons::draw_folder(
-                                                                ui.painter(),
-                                                                fr.center(),
-                                                                if is_active {
-                                                                    p.accent
-                                                                } else {
-                                                                    p.text_muted
-                                                                },
-                                                            );
-                                                            ui.label(
-                                                                RichText::new(truncate_label(
-                                                                    &ws.name, 16,
-                                                                ))
-                                                                .size(12.8)
-                                                                .strong()
-                                                                .color(if is_active {
-                                                                    p.text_primary
-                                                                } else {
-                                                                    p.text_secondary
-                                                                }),
-                                                            );
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(
-                                                                    Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    if is_active {
-                                                                        let (ar, aresp) = ui
-                                                                            .allocate_exact_size(
-                                                                                Vec2::splat(18.0),
-                                                                                Sense::click(),
-                                                                            );
-                                                                        let a_hov = sb_hover
-                                                                            .is_some_and(|pt| {
-                                                                                ar.contains(pt)
-                                                                            });
-                                                                        if a_hov {
-                                                                            ui.painter()
-                                                                                .rect_filled(
-                                                                                    ar,
-                                                                                    CornerRadius::same(4),
-                                                                                    p.surface_elevated,
-                                                                                );
-                                                                        }
-                                                                        icons::draw_plus(
-                                                                            ui.painter(),
-                                                                            ar.center(),
-                                                                            if a_hov {
-                                                                                p.text_primary
-                                                                            } else {
-                                                                                p.text_muted
-                                                                            },
-                                                                            3.5,
-                                                                        );
-                                                                        if aresp
-                                                                            .on_hover_text(
-                                                                                "New terminal (Ctrl+Shift+T)",
-                                                                            )
-                                                                            .clicked()
-                                                                        {
-                                                                            add_tab_clicked = true;
-                                                                        }
-                                                                    } else {
-                                                                        Frame::NONE
-                                                                            .fill(p.keycap_bg)
-                                                                            .corner_radius(
-                                                                                CornerRadius::same(
-                                                                                    4,
-                                                                                ),
-                                                                            )
-                                                                            .inner_margin(
-                                                                                Margin::symmetric(
-                                                                                    5, 1,
-                                                                                ),
-                                                                            )
-                                                                            .show(ui, |ui| {
-                                                                                ui.label(
-                                                                                    RichText::new(
-                                                                                        ws.tabs
-                                                                                            .len()
-                                                                                            .to_string(),
-                                                                                    )
-                                                                                    .size(10.0)
-                                                                                    .color(
-                                                                                        p.text_muted,
-                                                                                    ),
-                                                                                );
-                                                                            });
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                    }
-                                                    ui.add_space(1.0);
-                                                    ui.label(
-                                                        RichText::new(truncate_path(
-                                                            &ws.root_dir.to_string_lossy(),
-                                                            26,
-                                                        ))
-                                                        .size(10.8)
-                                                        .color(p.text_muted),
-                                                    );
-                                                })
-                                                .response;
+                                        let drag_pos_sb = ui
+                                            .input(|i| i.pointer.interact_pos())
+                                            .or(sb_hover);
+                                        let ws_count = input.workspaces.len();
 
-                                            if is_active {
+                                        for (ws_idx, ws) in input.workspaces.iter().enumerate() {
+                                            let is_active_ws = ws_idx == input.active_workspace;
+                                            let ws_meta = input
+                                                .workspace_tabs_meta
+                                                .get(ws_idx)
+                                                .map(Vec::as_slice)
+                                                .unwrap_or(&[]);
+
+                                            // Non-overlapping 3-zone workspace header (34px)
+                                            let (ws_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 34.0),
+                                                Sense::hover(),
+                                            );
+                                            let chev_rect = egui::Rect::from_min_max(
+                                                ws_rect.min,
+                                                egui::pos2(ws_rect.min.x + 22.0, ws_rect.max.y),
+                                            );
+                                            let plus_rect = egui::Rect::from_min_max(
+                                                egui::pos2(ws_rect.max.x - 24.0, ws_rect.min.y),
+                                                ws_rect.max,
+                                            );
+                                            let main_rect = egui::Rect::from_min_max(
+                                                egui::pos2(chev_rect.max.x, ws_rect.min.y),
+                                                egui::pos2(plus_rect.min.x, ws_rect.max.y),
+                                            );
+
+                                            let is_renaming_ws = state
+                                                .renaming_ws
+                                                .as_ref()
+                                                .is_some_and(|(i, _)| *i == ws_idx);
+
+                                            let chev_resp = ui.interact(
+                                                chev_rect,
+                                                ui.scope_id().with(("ws_chev", ws_idx)),
+                                                Sense::click(),
+                                            );
+                                            let plus_id = ui.scope_id().with(("ws_plus", ws_idx));
+                                            let plus_resp =
+                                                ui.interact(plus_rect, plus_id, Sense::click());
+                                            let main_resp = ui.interact(
+                                                main_rect,
+                                                ui.scope_id().with(("ws_main", ws_idx)),
+                                                Sense::click(),
+                                            );
+
+                                            let ws_hovered = sb_hover
+                                                .is_some_and(|pt| ws_rect.contains(pt));
+                                            let chev_hov = chev_resp.hovered();
+                                            let plus_hov = plus_resp.hovered();
+
+                                            // 1. Background & active indicator drawn first (never over text)
+                                            if is_active_ws {
+                                                ui.painter().rect_filled(
+                                                    ws_rect,
+                                                    CornerRadius::same(7),
+                                                    p.surface_card_hover,
+                                                );
                                                 let pill_rect = egui::Rect::from_center_size(
                                                     egui::pos2(
-                                                        card_resp.rect.min.x + 1.5,
-                                                        card_resp.rect.center().y,
+                                                        ws_rect.min.x + 1.5,
+                                                        ws_rect.center().y,
                                                     ),
-                                                    Vec2::new(2.5, 20.0),
+                                                    Vec2::new(2.5, 18.0),
                                                 );
                                                 ui.painter().rect_filled(
                                                     pill_rect,
                                                     CornerRadius::same(2),
                                                     p.accent,
                                                 );
-                                            }
-
-                                            let interact = ui.interact(
-                                                card_resp.rect,
-                                                ui.scope_id().with(("ws_card", idx)),
-                                                Sense::click(),
-                                            );
-                                            if !is_active && interact.hovered() {
+                                            } else if ws_hovered {
                                                 ui.painter().rect_filled(
-                                                    card_resp.rect,
-                                                    CornerRadius::same(8),
+                                                    ws_rect,
+                                                    CornerRadius::same(7),
                                                     p.surface_card,
                                                 );
                                             }
-                                            if add_tab_clicked {
-                                                actions.push(UiAction::NewTab(None));
-                                            } else if interact.clicked() {
-                                                actions.push(UiAction::SelectWorkspace(idx));
+
+                                            // 2. Chevron button
+                                            let chev_inner = egui::Rect::from_center_size(
+                                                chev_rect.center(),
+                                                Vec2::splat(18.0),
+                                            );
+                                            if chev_hov {
+                                                ui.painter().rect_filled(
+                                                    chev_inner,
+                                                    CornerRadius::same(4),
+                                                    p.surface_elevated,
+                                                );
                                             }
-                                            interact.context_menu(|ui| {
+                                            let chev_col = if chev_hov {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            };
+                                            if ws.collapsed {
+                                                icons::draw_chevron_right(
+                                                    ui.painter(),
+                                                    chev_rect.center(),
+                                                    chev_col,
+                                                );
+                                            } else {
+                                                icons::draw_chevron_down(
+                                                    ui.painter(),
+                                                    chev_rect.center(),
+                                                    chev_col,
+                                                );
+                                            }
+
+                                            // 3. Plus button (left-click default shell, right-click shell menu)
+                                            let plus_inner = egui::Rect::from_center_size(
+                                                plus_rect.center(),
+                                                Vec2::splat(20.0),
+                                            );
+                                            if plus_hov {
+                                                ui.painter().rect_filled(
+                                                    plus_inner,
+                                                    CornerRadius::same(5),
+                                                    p.surface_elevated,
+                                                );
+                                            }
+                                            let plus_col = if plus_hov {
+                                                p.text_primary
+                                            } else if is_active_ws || ws_hovered {
+                                                p.text_secondary
+                                            } else {
+                                                p.text_muted
+                                            };
+                                            icons::draw_plus(
+                                                ui.painter(),
+                                                plus_rect.center(),
+                                                plus_col,
+                                                3.6,
+                                            );
+
+                                            // 4. Folder icon + adaptive workspace name + collapsed badge/attention dot
+                                            if is_renaming_ws {
+                                                if let Some((_, ref mut buf)) = state.renaming_ws {
+                                                    let te_rect = egui::Rect::from_min_max(
+                                                        egui::pos2(
+                                                            main_rect.min.x + 2.0,
+                                                            main_rect.min.y + 4.0,
+                                                        ),
+                                                        egui::pos2(
+                                                            main_rect.max.x - 4.0,
+                                                            main_rect.max.y - 4.0,
+                                                        ),
+                                                    );
+                                                    let te = ui.put(
+                                                        te_rect,
+                                                        egui::TextEdit::singleline(buf)
+                                                            .desired_width(te_rect.width()),
+                                                    );
+                                                    te.request_focus();
+                                                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                                        let name = buf.trim().to_string();
+                                                        if !name.is_empty() {
+                                                            actions.push(
+                                                                UiAction::RenameWorkspace {
+                                                                    idx: ws_idx,
+                                                                    name,
+                                                                },
+                                                            );
+                                                        }
+                                                        state.renaming_ws = None;
+                                                    } else if ui
+                                                        .input(|i| i.key_pressed(Key::Escape))
+                                                        || te.lost_focus()
+                                                    {
+                                                        state.renaming_ws = None;
+                                                    }
+                                                }
+                                            } else {
+                                                icons::draw_folder(
+                                                    ui.painter(),
+                                                    egui::pos2(
+                                                        main_rect.min.x + 8.0,
+                                                        main_rect.center().y,
+                                                    ),
+                                                    if is_active_ws {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_muted
+                                                    },
+                                                );
+
+                                                let mut name_right = main_rect.max.x - 4.0;
+                                                if ws.collapsed {
+                                                    let has_waiting = ws_meta.iter().any(|m| {
+                                                        m.agent_state == AgentState::WaitingApproval
+                                                    });
+                                                    let has_unread = ws_meta.iter().any(|m| {
+                                                        m.unread_attention
+                                                            && m.agent_state == AgentState::Completed
+                                                    });
+                                                    let has_error = ws_meta.iter().any(|m| {
+                                                        m.exited || m.agent_state == AgentState::Error
+                                                    });
+
+                                                    let count_str = ws.tabs.len().to_string();
+                                                    let badge_w =
+                                                        (count_str.len() as f32 * 6.5 + 10.0)
+                                                            .max(18.0);
+                                                    let badge_rect = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            main_rect.max.x - badge_w * 0.5 - 2.0,
+                                                            main_rect.center().y,
+                                                        ),
+                                                        Vec2::new(badge_w, 16.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        badge_rect,
+                                                        CornerRadius::same(4),
+                                                        p.keycap_bg,
+                                                    );
+                                                    ui.painter().text(
+                                                        badge_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        &count_str,
+                                                        egui::FontId::proportional(10.0),
+                                                        p.text_muted,
+                                                    );
+                                                    name_right = badge_rect.min.x - 6.0;
+
+                                                    if has_waiting || has_unread || has_error {
+                                                        let dot_col = if has_waiting {
+                                                            Color32::from_rgb(238, 179, 72)
+                                                        } else if has_error {
+                                                            p.toast_err
+                                                        } else {
+                                                            p.toast_fg
+                                                        };
+                                                        let dot_x = name_right - 3.0;
+                                                        ui.painter().circle_filled(
+                                                            egui::pos2(dot_x, main_rect.center().y),
+                                                            3.0,
+                                                            dot_col,
+                                                        );
+                                                        name_right = dot_x - 7.0;
+                                                    }
+                                                }
+
+                                                let name_font = egui::FontId::proportional(12.6);
+                                                let name_max_w =
+                                                    (name_right - (main_rect.min.x + 20.0)).max(24.0);
+                                                let ws_label = truncate_to_width(
+                                                    ui.painter(),
+                                                    &ws.name,
+                                                    name_font.clone(),
+                                                    name_max_w,
+                                                );
+                                                ui.painter().text(
+                                                    egui::pos2(
+                                                        main_rect.min.x + 20.0,
+                                                        main_rect.center().y,
+                                                    ),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    ws_label,
+                                                    name_font,
+                                                    if is_active_ws {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_secondary
+                                                    },
+                                                );
+                                            }
+
+                                            // 5. Header actions
+                                            let plus_resp = plus_resp
+                                                .on_hover_text(tr.sidebar_new_tab_tooltip);
+                                            if chev_resp.clicked() {
+                                                actions.push(UiAction::ToggleWorkspaceCollapsed(
+                                                    ws_idx,
+                                                ));
+                                            } else if plus_resp.clicked() {
+                                                actions.push(UiAction::NewTabInWorkspace {
+                                                    ws_idx,
+                                                    shell_id: None,
+                                                });
+                                            } else if main_resp.clicked() && !is_renaming_ws {
+                                                actions.push(UiAction::SelectWorkspace(ws_idx));
+                                            }
+
+                                            plus_resp.context_menu(|ui| {
+                                                ui.set_min_width(176.0);
+                                                ui.label(
+                                                    RichText::new(tr.profiles)
+                                                        .size(9.5)
+                                                        .strong()
+                                                        .color(p.text_muted),
+                                                );
+                                                ui.add_space(2.0);
+                                                for sh in input.shells {
+                                                    if ui.button(&sh.name).clicked() {
+                                                        actions.push(UiAction::NewTabInWorkspace {
+                                                            ws_idx,
+                                                            shell_id: Some(sh.id.clone()),
+                                                        });
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+
+                                            main_resp.context_menu(|ui| {
                                                 if ui.button(tr.menu_rename).clicked() {
                                                     state.renaming_ws =
-                                                        Some((idx, ws.name.clone()));
+                                                        Some((ws_idx, ws.name.clone()));
                                                     ui.close();
                                                 }
                                                 if ui.button(tr.menu_new_terminal_here).clicked() {
-                                                    actions.push(UiAction::SelectWorkspace(idx));
-                                                    actions.push(UiAction::NewTab(None));
+                                                    actions.push(UiAction::NewTabInWorkspace {
+                                                        ws_idx,
+                                                        shell_id: None,
+                                                    });
                                                     ui.close();
                                                 }
                                                 if ui.button(tr.menu_open_in_explorer).clicked() {
@@ -848,167 +966,207 @@ pub fn draw_chrome(
                                                     ));
                                                     ui.close();
                                                 }
-                                                if input.workspaces.len() > 1 {
+                                                if ws_count > 1 {
                                                     ui.separator();
-                                                    if ui.button(tr.menu_remove_workspace).clicked() {
-                                                        actions.push(UiAction::DeleteWorkspace(idx));
+                                                    if ui.button(tr.menu_remove_workspace).clicked()
+                                                    {
+                                                        actions
+                                                            .push(UiAction::DeleteWorkspace(ws_idx));
                                                         ui.close();
                                                     }
                                                 }
                                             });
 
-                                            // Tree-connected terminal list under the active workspace
-                                            if is_active {
+                                            // 6. Expanded terminal cards (available for ANY workspace!)
+                                            if !ws.collapsed {
                                                 ui.add_space(3.0);
-                                                let tree_x = card_resp.rect.min.x + 16.0;
-                                                let first_y = ui.cursor().min.y;
-                                                let mut last_y = first_y;
+                                                let mut tab_card_rects: Vec<(usize, egui::Rect)> =
+                                                    Vec::with_capacity(ws.tabs.len());
 
                                                 for (t_idx, tab) in ws.tabs.iter().enumerate() {
-                                                    let is_active_tab = t_idx == ws.active_tab;
-                                                    let (row_rect, _) = ui.allocate_exact_size(
-                                                        Vec2::new(ui.available_width(), 27.0),
+                                                    let is_active_tab =
+                                                        is_active_ws && t_idx == ws.active_tab;
+                                                    let fallback_title = tab.display_title();
+                                                    let meta = ws_meta.get(t_idx);
+                                                    let title_text = meta
+                                                        .map(|m| m.display_title.as_str())
+                                                        .unwrap_or(fallback_title);
+                                                    let subtitle_text = meta
+                                                        .map(|m| m.subtitle.as_str())
+                                                        .unwrap_or("");
+                                                    let tab_kind = meta
+                                                        .map(|m| m.shell_kind)
+                                                        .unwrap_or(input.active_shell_kind);
+                                                    let agent_state = meta
+                                                        .map(|m| m.agent_state)
+                                                        .unwrap_or(AgentState::Idle);
+                                                    let unread =
+                                                        meta.is_some_and(|m| m.unread_attention);
+                                                    let exited = meta.is_some_and(|m| m.exited);
+                                                    let is_agent =
+                                                        meta.is_some_and(|m| m.is_agent);
+                                                    let has_custom =
+                                                        meta.is_some_and(|m| m.has_custom_title);
+
+                                                    let (slot_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::new(ui.available_width(), 44.0),
                                                         Sense::hover(),
                                                     );
-                                                    let indented = egui::Rect::from_min_max(
+                                                    let card_rect = egui::Rect::from_min_max(
                                                         egui::pos2(
-                                                            row_rect.min.x + 24.0,
-                                                            row_rect.min.y + 1.0,
+                                                            slot_rect.min.x + 8.0,
+                                                            slot_rect.min.y + 1.0,
                                                         ),
                                                         egui::pos2(
-                                                            row_rect.max.x,
-                                                            row_rect.max.y - 1.0,
+                                                            slot_rect.max.x,
+                                                            slot_rect.max.y - 1.0,
                                                         ),
                                                     );
-                                                    last_y = indented.center().y;
-                                                    let row_hovered = sb_hover
-                                                        .is_some_and(|pt| indented.contains(pt));
-                                                    let row_resp = ui.interact(
-                                                        indented,
-                                                        ui.scope_id().with(("sb_tab_item", t_idx)),
-                                                        Sense::click(),
-                                                    );
-
-                                                    // Subtle horizontal branch tick
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            egui::pos2(tree_x, indented.center().y),
-                                                            egui::pos2(
-                                                                indented.min.x - 2.0,
-                                                                indented.center().y,
-                                                            ),
-                                                        ],
-                                                        Stroke::new(1.0, p.border_subtle),
-                                                    );
-
-                                                    if is_active_tab {
-                                                        ui.painter().rect_filled(
-                                                            indented,
-                                                            CornerRadius::same(6),
-                                                            p.accent_soft,
-                                                        );
-                                                    } else if row_hovered {
-                                                        ui.painter().rect_filled(
-                                                            indented,
-                                                            CornerRadius::same(6),
-                                                            p.surface_card,
-                                                        );
-                                                    }
-
-                                                    let (tab_kind, tab_exited) = input
-                                                        .tab_meta
-                                                        .get(t_idx)
-                                                        .copied()
-                                                        .unwrap_or((input.active_shell_kind, false));
-                                                    let icon_col = if tab_exited {
-                                                        p.text_muted.linear_multiply(0.6)
-                                                    } else if is_active_tab {
-                                                        shell_accent(tab_kind, &p)
-                                                    } else {
-                                                        p.text_muted
-                                                    };
-                                                    icons::draw_shell_icon(
-                                                        ui.painter(),
-                                                        egui::pos2(
-                                                            indented.min.x + 12.0,
-                                                            indented.center().y,
-                                                        ),
-                                                        tab_kind,
-                                                        icon_col,
-                                                    );
+                                                    tab_card_rects.push((t_idx, card_rect));
 
                                                     let close_rect = egui::Rect::from_center_size(
                                                         egui::pos2(
-                                                            indented.max.x - 12.0,
-                                                            indented.center().y,
+                                                            card_rect.max.x - 14.0,
+                                                            card_rect.min.y + 14.0,
                                                         ),
-                                                        Vec2::splat(18.0),
+                                                        Vec2::splat(20.0),
                                                     );
-                                                    let close_hovered = sb_hover
-                                                        .is_some_and(|pt| close_rect.contains(pt));
-                                                    let mut close_clicked = false;
-                                                    if is_active_tab || row_hovered {
-                                                        let c_resp = ui.interact(
-                                                            close_rect,
-                                                            ui.scope_id()
-                                                                .with(("sb_tab_close", t_idx)),
-                                                            Sense::click(),
-                                                        );
-                                                        if close_hovered {
-                                                            ui.painter().rect_filled(
-                                                                close_rect,
-                                                                CornerRadius::same(4),
-                                                                p.surface_elevated,
-                                                            );
-                                                        }
-                                                        icons::draw_close(
-                                                            ui.painter(),
-                                                            close_rect.center(),
-                                                            if close_hovered {
-                                                                p.text_primary
-                                                            } else {
-                                                                p.text_muted
-                                                            },
-                                                            3.1,
-                                                        );
-                                                        close_clicked = c_resp.clicked();
-                                                    }
-
-                                                    let title_right = if tab_exited
-                                                        && !is_active_tab
-                                                        && !row_hovered
-                                                    {
-                                                        indented.max.x - 16.0
-                                                    } else {
-                                                        close_rect.min.x - 3.0
-                                                    };
-                                                    if tab_exited && !is_active_tab && !row_hovered
-                                                    {
-                                                        ui.painter().circle_filled(
-                                                            egui::pos2(
-                                                                indented.max.x - 10.0,
-                                                                indented.center().y,
-                                                            ),
-                                                            3.0,
-                                                            Color32::from_rgb(232, 197, 116),
-                                                        );
-                                                    }
-
-                                                    let title_rect = egui::Rect::from_min_max(
+                                                    let main_card_rect = egui::Rect::from_min_max(
+                                                        card_rect.min,
                                                         egui::pos2(
-                                                            indented.min.x + 25.0,
-                                                            indented.min.y + 2.0,
+                                                            close_rect.min.x,
+                                                            card_rect.max.y,
                                                         ),
-                                                        egui::pos2(title_right, indented.max.y - 2.0),
                                                     );
+
+                                                    let card_hovered = sb_hover
+                                                        .is_some_and(|pt| card_rect.contains(pt));
+                                                    let show_close = is_active_tab || card_hovered;
+                                                    let is_dragging_this =
+                                                        state.dragging_sidebar_tab
+                                                            == Some((ws_idx, t_idx));
+
                                                     let is_renaming_tab = state
                                                         .renaming_tab
                                                         .as_ref()
-                                                        .is_some_and(|(i, _, in_sb)| {
-                                                            *i == t_idx && *in_sb
+                                                        .is_some_and(|(w, t, _, in_sb)| {
+                                                            *w == ws_idx && *t == t_idx && *in_sb
                                                         });
+
+                                                    let row_resp = ui.interact(
+                                                        main_card_rect,
+                                                        ui.scope_id()
+                                                            .with(("sb_tab_card", ws_idx, t_idx)),
+                                                        Sense::click_and_drag(),
+                                                    );
+                                                    let close_resp = if show_close {
+                                                        Some(ui.interact(
+                                                            close_rect,
+                                                            ui.scope_id().with((
+                                                                "sb_tab_close",
+                                                                ws_idx,
+                                                                t_idx,
+                                                            )),
+                                                            Sense::click(),
+                                                        ))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let close_hov = close_resp
+                                                        .as_ref()
+                                                        .is_some_and(|r| r.hovered());
+
+                                                    // Background & border FIRST
+                                                    if is_dragging_this {
+                                                        ui.painter().rect_filled(
+                                                            card_rect,
+                                                            CornerRadius::same(7),
+                                                            p.accent_soft,
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            card_rect,
+                                                            CornerRadius::same(7),
+                                                            Stroke::new(
+                                                                1.0,
+                                                                p.accent.linear_multiply(0.75),
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    } else if is_active_tab {
+                                                        ui.painter().rect_filled(
+                                                            card_rect,
+                                                            CornerRadius::same(7),
+                                                            p.accent_soft,
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            card_rect,
+                                                            CornerRadius::same(7),
+                                                            Stroke::new(
+                                                                1.0,
+                                                                p.accent.linear_multiply(0.45),
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    } else if card_hovered {
+                                                        ui.painter().rect_filled(
+                                                            card_rect,
+                                                            CornerRadius::same(7),
+                                                            p.surface_card_hover,
+                                                        );
+                                                    } else {
+                                                        ui.painter().rect_filled(
+                                                            card_rect,
+                                                            CornerRadius::same(7),
+                                                            Color32::TRANSPARENT,
+                                                        );
+                                                    }
+
+                                                    // Row 1: status dot (or shell icon for idle non-agent) + adaptive title + close button
+                                                    let row1_y = card_rect.min.y + 14.0;
+                                                    let row2_y = card_rect.min.y + 30.0;
+                                                    let icon_cx = card_rect.min.x + 13.0;
+                                                    if is_agent
+                                                        || exited
+                                                        || agent_state != AgentState::Idle
+                                                    {
+                                                        draw_status_dot(
+                                                            &ctx,
+                                                            ui.painter(),
+                                                            egui::pos2(icon_cx, row1_y),
+                                                            agent_state,
+                                                            unread,
+                                                            exited,
+                                                            &p,
+                                                        );
+                                                    } else {
+                                                        icons::draw_shell_icon(
+                                                            ui.painter(),
+                                                            egui::pos2(icon_cx, row1_y),
+                                                            tab_kind,
+                                                            if is_active_tab {
+                                                                shell_accent(tab_kind, &p)
+                                                            } else {
+                                                                p.text_muted
+                                                            },
+                                                        );
+                                                    }
+
+                                                    let title_left = card_rect.min.x + 25.0;
+                                                    let title_right = if show_close {
+                                                        close_rect.min.x - 3.0
+                                                    } else {
+                                                        card_rect.max.x - 8.0
+                                                    };
+                                                    let title_rect = egui::Rect::from_min_max(
+                                                        egui::pos2(title_left, card_rect.min.y + 4.0),
+                                                        egui::pos2(
+                                                            title_right,
+                                                            card_rect.min.y + 24.0,
+                                                        ),
+                                                    );
+
                                                     if is_renaming_tab {
-                                                        if let Some((_, ref mut buf, _)) =
+                                                        if let Some((_, _, ref mut buf, _)) =
                                                             state.renaming_tab
                                                         {
                                                             let te_resp = ui.put(
@@ -1024,11 +1182,14 @@ pub fn draw_chrome(
                                                             }) {
                                                                 let trimmed =
                                                                     buf.trim().to_string();
-                                                                actions.push(UiAction::RenameTab {
-                                                                    idx: t_idx,
-                                                                    title: (!trimmed.is_empty())
-                                                                        .then_some(trimmed),
-                                                                });
+                                                                actions.push(
+                                                                    UiAction::RenameTabInWorkspace {
+                                                                        ws_idx,
+                                                                        tab_idx: t_idx,
+                                                                        title: (!trimmed.is_empty())
+                                                                            .then_some(trimmed),
+                                                                    },
+                                                                );
                                                                 state.renaming_tab = None;
                                                             } else if ui.input(|i| {
                                                                 i.key_pressed(Key::Escape)
@@ -1038,38 +1199,126 @@ pub fn draw_chrome(
                                                             }
                                                         }
                                                     } else {
-                                                        let label_raw = tab.display_title();
+                                                        let title_font =
+                                                            egui::FontId::proportional(12.2);
+                                                        let max_title_w =
+                                                            (title_right - title_left).max(20.0);
+                                                        let rendered_title = truncate_to_width(
+                                                            ui.painter(),
+                                                            title_text,
+                                                            title_font.clone(),
+                                                            max_title_w,
+                                                        );
+                                                        let title_col = if exited {
+                                                            p.text_muted.linear_multiply(0.8)
+                                                        } else if is_active_tab
+                                                            || (unread
+                                                                && agent_state
+                                                                    == AgentState::Completed)
+                                                        {
+                                                            p.text_primary
+                                                        } else {
+                                                            p.text_secondary
+                                                        };
                                                         ui.painter().text(
-                                                            egui::pos2(
-                                                                title_rect.min.x,
-                                                                indented.center().y,
-                                                            ),
+                                                            egui::pos2(title_left, row1_y),
                                                             egui::Align2::LEFT_CENTER,
-                                                            truncate_label(label_raw, 18),
-                                                            egui::FontId::proportional(11.8),
-                                                            if tab_exited {
-                                                                p.text_muted.linear_multiply(0.8)
-                                                            } else if is_active_tab {
-                                                                p.text_primary
-                                                            } else {
-                                                                p.text_secondary
-                                                            },
+                                                            rendered_title,
+                                                            title_font,
+                                                            title_col,
                                                         );
                                                     }
 
+                                                    // Row 2: concise subtitle (`agy · 运行中` / `pwsh · aeterm`)
+                                                    let sub_font = egui::FontId::proportional(10.5);
+                                                    let sub_max_w =
+                                                        (card_rect.max.x - 8.0 - title_left)
+                                                            .max(20.0);
+                                                    let rendered_sub = truncate_to_width(
+                                                        ui.painter(),
+                                                        subtitle_text,
+                                                        sub_font.clone(),
+                                                        sub_max_w,
+                                                    );
+                                                    let sub_col = if exited
+                                                        || agent_state == AgentState::Error
+                                                    {
+                                                        p.toast_err
+                                                    } else if agent_state
+                                                        == AgentState::WaitingApproval
+                                                    {
+                                                        Color32::from_rgb(238, 179, 72)
+                                                    } else if unread
+                                                        && agent_state == AgentState::Completed
+                                                    {
+                                                        p.toast_fg
+                                                    } else if agent_state == AgentState::Running
+                                                        && is_agent
+                                                    {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_muted
+                                                    };
+                                                    ui.painter().text(
+                                                        egui::pos2(title_left, row2_y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        rendered_sub,
+                                                        sub_font,
+                                                        sub_col,
+                                                    );
+
+                                                    // Close button foreground
+                                                    if show_close {
+                                                        if close_hov {
+                                                            ui.painter().rect_filled(
+                                                                close_rect,
+                                                                CornerRadius::same(4),
+                                                                p.surface_elevated,
+                                                            );
+                                                        }
+                                                        icons::draw_close(
+                                                            ui.painter(),
+                                                            close_rect.center(),
+                                                            if close_hov {
+                                                                p.text_primary
+                                                            } else {
+                                                                p.text_muted
+                                                            },
+                                                            3.1,
+                                                        );
+                                                    }
+
+                                                    let close_clicked = close_resp
+                                                        .is_some_and(|r| r.clicked());
+                                                    if !is_renaming_tab && row_resp.drag_started() {
+                                                        state.dragging_sidebar_tab =
+                                                            Some((ws_idx, t_idx));
+                                                    }
+
                                                     if close_clicked || row_resp.middle_clicked() {
-                                                        actions.push(UiAction::CloseTab(t_idx));
+                                                        actions.push(
+                                                            UiAction::CloseTabInWorkspace {
+                                                                ws_idx,
+                                                                tab_idx: t_idx,
+                                                            },
+                                                        );
                                                     } else if row_resp.double_clicked()
                                                         && !is_renaming_tab
                                                     {
                                                         state.renaming_tab = Some((
+                                                            ws_idx,
                                                             t_idx,
                                                             tab.display_title().to_string(),
                                                             true,
                                                         ));
                                                     } else if row_resp.clicked() && !is_renaming_tab
                                                     {
-                                                        actions.push(UiAction::SelectTab(t_idx));
+                                                        actions.push(
+                                                            UiAction::SelectWorkspaceTab {
+                                                                ws_idx,
+                                                                tab_idx: t_idx,
+                                                            },
+                                                        );
                                                     }
 
                                                     let tab_title_owned =
@@ -1077,9 +1326,11 @@ pub fn draw_chrome(
                                                     row_resp.context_menu(|ui| {
                                                         show_tab_context_menu(
                                                             ui,
+                                                            ws_idx,
                                                             t_idx,
                                                             ws.tabs.len(),
                                                             &tab_title_owned,
+                                                            has_custom,
                                                             true,
                                                             tr,
                                                             state,
@@ -1088,162 +1339,141 @@ pub fn draw_chrome(
                                                     });
                                                 }
 
-                                                if !ws.tabs.is_empty() {
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            egui::pos2(tree_x, first_y - 2.0),
-                                                            egui::pos2(tree_x, last_y),
-                                                        ],
-                                                        Stroke::new(1.0, p.border_subtle),
-                                                    );
+                                                // Intra-workspace sidebar drag-to-reorder
+                                                if let Some((drag_ws, from_idx)) =
+                                                    state.dragging_sidebar_tab
+                                                {
+                                                    if drag_ws == ws_idx {
+                                                        if let Some(dp) = drag_pos_sb {
+                                                            let mut insert_pos =
+                                                                tab_card_rects.len();
+                                                            for (pos_i, &(_, r)) in
+                                                                tab_card_rects.iter().enumerate()
+                                                            {
+                                                                if dp.y < r.center().y {
+                                                                    insert_pos = pos_i;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            if !tab_card_rects.is_empty() {
+                                                                let line_y = if let Some(&(_, r)) =
+                                                                    tab_card_rects.get(insert_pos)
+                                                                {
+                                                                    r.min.y - 1.0
+                                                                } else {
+                                                                    tab_card_rects
+                                                                        .last()
+                                                                        .unwrap()
+                                                                        .1
+                                                                        .max
+                                                                        .y
+                                                                        + 1.0
+                                                                };
+                                                                let lx = tab_card_rects[0].1.min.x;
+                                                                let rx = tab_card_rects[0].1.max.x;
+                                                                ui.painter().line_segment(
+                                                                    [
+                                                                        egui::pos2(lx, line_y),
+                                                                        egui::pos2(rx, line_y),
+                                                                    ],
+                                                                    Stroke::new(2.0, p.accent),
+                                                                );
+                                                            }
+                                                            if !ui.input(|i| {
+                                                                i.pointer.primary_down()
+                                                            }) {
+                                                                let to_idx =
+                                                                    if insert_pos > from_idx {
+                                                                        insert_pos - 1
+                                                                    } else {
+                                                                        insert_pos
+                                                                    };
+                                                                if to_idx != from_idx
+                                                                    && to_idx < tab_card_rects.len()
+                                                                {
+                                                                    actions.push(
+                                                                        UiAction::MoveTabInWorkspace {
+                                                                            ws_idx,
+                                                                            from: from_idx,
+                                                                            to: to_idx,
+                                                                        },
+                                                                    );
+                                                                }
+                                                                state.dragging_sidebar_tab = None;
+                                                            }
+                                                        } else if !ui
+                                                            .input(|i| i.pointer.primary_down())
+                                                        {
+                                                            state.dragging_sidebar_tab = None;
+                                                        }
+                                                    }
                                                 }
                                             }
-                                            ui.add_space(5.0);
+                                            ui.add_space(7.0);
                                         }
                                     });
                             });
                     },
                 );
 
-                // Sidebar Footer: Command Palette pill + Find/Settings icons
+                // Sidebar Footer: single sleek 3-icon toolbar (New Workspace | Commands | Settings)
                 let ftr_rect = egui::Rect::from_min_max(
-                    egui::pos2(full_sb.min.x, full_sb.max.y - footer_h),
+                    egui::pos2(full_sb.min.x, full_sb.max.y - SIDEBAR_FOOTER_HEIGHT),
                     full_sb.max,
                 );
                 ui.painter().line_segment(
                     [
-                        egui::pos2(ftr_rect.min.x + 10.0, ftr_rect.min.y + 0.5),
-                        egui::pos2(ftr_rect.max.x - 10.0, ftr_rect.min.y + 0.5),
+                        egui::pos2(ftr_rect.min.x + 8.0, ftr_rect.min.y + 0.5),
+                        egui::pos2(ftr_rect.max.x - 8.0, ftr_rect.min.y + 0.5),
                     ],
                     Stroke::new(1.0, p.border_subtle),
                 );
-                let pal_rect = egui::Rect::from_min_max(
-                    egui::pos2(ftr_rect.min.x + 10.0, ftr_rect.min.y + 10.0),
-                    egui::pos2(ftr_rect.max.x - 10.0, ftr_rect.min.y + 40.0),
-                );
-                let pal_hov = hdr_hover.is_some_and(|pt| pal_rect.contains(pt));
-                let pal_resp = ui.interact(
-                    pal_rect,
-                    Id::unique("sidebar_cmd_palette_pill"),
-                    Sense::click(),
-                );
-                ui.painter().rect_filled(
-                    pal_rect,
-                    CornerRadius::same(7),
-                    if pal_hov {
-                        p.surface_card_hover
-                    } else {
-                        p.surface_card
-                    },
-                );
-                ui.painter().rect_stroke(
-                    pal_rect,
-                    CornerRadius::same(7),
-                    Stroke::new(
-                        1.0,
-                        if pal_hov {
-                            p.border_strong
-                        } else {
-                            p.border_subtle
-                        },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                icons::draw_search(
-                    ui.painter(),
-                    egui::pos2(pal_rect.min.x + 14.0, pal_rect.center().y),
-                    p.text_muted,
-                );
-                ui.painter().text(
-                    egui::pos2(pal_rect.min.x + 28.0, pal_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    tr.commands,
-                    egui::FontId::proportional(12.0),
-                    if pal_hov {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    },
-                );
-                let kc_rect = egui::Rect::from_center_size(
-                    egui::pos2(pal_rect.max.x - 22.0, pal_rect.center().y),
-                    Vec2::new(30.0, 18.0),
-                );
-                ui.painter()
-                    .rect_filled(kc_rect, CornerRadius::same(4), p.keycap_bg);
-                ui.painter().rect_stroke(
-                    kc_rect,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0, p.keycap_border),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    kc_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "F2",
-                    egui::FontId::proportional(10.0),
-                    p.text_muted,
-                );
-                if pal_resp
-                    .on_hover_text("Command Palette (F2 / Ctrl+Shift+P)")
-                    .clicked()
-                {
-                    actions.push(UiAction::OpenPalette);
-                }
-
-                // Compact Find + Settings row
-                let row_y = ftr_rect.min.y + 57.0;
-                let find_rect = egui::Rect::from_min_size(
-                    egui::pos2(ftr_rect.min.x + 10.0, row_y - 12.0),
-                    Vec2::new((ftr_rect.width() - 26.0) * 0.5, 24.0),
-                );
-                let settings_rect = egui::Rect::from_min_size(
-                    egui::pos2(find_rect.max.x + 6.0, row_y - 12.0),
-                    Vec2::new((ftr_rect.width() - 26.0) * 0.5, 24.0),
-                );
-                let f_hov = hdr_hover.is_some_and(|pt| find_rect.contains(pt));
-                let f_resp = ui.interact(find_rect, Id::unique("sb_footer_find"), Sense::click());
-                if f_hov {
-                    ui.painter()
-                        .rect_filled(find_rect, CornerRadius::same(6), p.surface_card);
-                }
-                icons::draw_search(
-                    ui.painter(),
-                    egui::pos2(find_rect.min.x + 14.0, find_rect.center().y),
-                    if f_hov { p.text_primary } else { p.text_muted },
-                );
-                ui.painter().text(
-                    egui::pos2(find_rect.min.x + 26.0, find_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    tr.find,
-                    egui::FontId::proportional(11.5),
-                    if f_hov { p.text_primary } else { p.text_muted },
-                );
-                if f_resp.on_hover_text("Find (Ctrl+Shift+F)").clicked() {
-                    actions.push(UiAction::OpenFind);
-                }
-
-                let s_hov = hdr_hover.is_some_and(|pt| settings_rect.contains(pt));
-                let s_resp =
-                    ui.interact(settings_rect, Id::unique("sb_footer_settings"), Sense::click());
-                if s_hov {
-                    ui.painter()
-                        .rect_filled(settings_rect, CornerRadius::same(6), p.surface_card);
-                }
-                icons::draw_settings(
-                    ui.painter(),
-                    egui::pos2(settings_rect.min.x + 14.0, settings_rect.center().y),
-                    if s_hov { p.text_primary } else { p.text_muted },
-                );
-                ui.painter().text(
-                    egui::pos2(settings_rect.min.x + 26.0, settings_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    tr.settings,
-                    egui::FontId::proportional(11.5),
-                    if s_hov { p.text_primary } else { p.text_muted },
-                );
-                if s_resp.on_hover_text("Settings (Ctrl+,)").clicked() {
-                    actions.push(UiAction::ToggleSettings);
+                let btn_gap = 6.0;
+                let btn_w = (ftr_rect.width() - 16.0 - btn_gap * 2.0) / 3.0;
+                let btn_h = 26.0;
+                let btn_y = ftr_rect.center().y - btn_h * 0.5;
+                let footer_buttons = [
+                    ("sb_ftr_new_ws", tr.sidebar_new_workspace, 0usize),
+                    ("sb_ftr_commands", tr.commands, 1usize),
+                    ("sb_ftr_settings", tr.settings, 2usize),
+                ];
+                for (id_name, tooltip, idx) in footer_buttons {
+                    let bx = ftr_rect.min.x + 8.0 + idx as f32 * (btn_w + btn_gap);
+                    let brect = egui::Rect::from_min_size(
+                        egui::pos2(bx, btn_y),
+                        Vec2::new(btn_w, btn_h),
+                    );
+                    let hov = hdr_hover.is_some_and(|pt| brect.contains(pt));
+                    let resp = ui.interact(brect, Id::unique(id_name), Sense::click());
+                    if hov {
+                        ui.painter().rect_filled(
+                            brect,
+                            CornerRadius::same(6),
+                            p.surface_card_hover,
+                        );
+                    }
+                    let fg = if hov { p.text_primary } else { p.text_muted };
+                    match idx {
+                        0 => icons::draw_folder_plus(ui.painter(), brect.center(), fg),
+                        1 => icons::draw_palette(ui.painter(), brect.center(), fg),
+                        _ => icons::draw_settings(ui.painter(), brect.center(), fg),
+                    }
+                    if resp.on_hover_text(tooltip).clicked() {
+                        match idx {
+                            0 => {
+                                state.show_new_workspace = true;
+                                state.new_ws_focus_pending = true;
+                                state.new_ws_name.clear();
+                                state.new_ws_name_edited = false;
+                                state.new_ws_error = None;
+                                state.new_ws_dir = sanitize_dir_path(input.active_cwd)
+                                    .to_string_lossy()
+                                    .to_string();
+                            }
+                            1 => actions.push(UiAction::OpenPalette),
+                            _ => actions.push(UiAction::ToggleSettings),
+                        }
+                    }
                 }
             });
         sidebar_rect_opt = Some(sb_resp.response.rect);
@@ -1431,11 +1661,24 @@ pub fn draw_chrome(
                                             );
                                         }
 
-                                        let (tab_kind, tab_exited) = input
-                                            .tab_meta
-                                            .get(idx)
-                                            .copied()
-                                            .unwrap_or((input.active_shell_kind, false));
+                                        let active_ws_meta = input
+                                            .workspace_tabs_meta
+                                            .get(input.active_workspace)
+                                            .map(Vec::as_slice)
+                                            .unwrap_or(&[]);
+                                        let meta = active_ws_meta.get(idx);
+                                        let tab_kind = meta
+                                            .map(|m| m.shell_kind)
+                                            .unwrap_or(input.active_shell_kind);
+                                        let tab_exited = meta.is_some_and(|m| m.exited);
+                                        let tab_agent = meta.is_some_and(|m| m.is_agent);
+                                        let tab_state = meta
+                                            .map(|m| m.agent_state)
+                                            .unwrap_or(AgentState::Idle);
+                                        let tab_unread =
+                                            meta.is_some_and(|m| m.unread_attention);
+                                        let tab_has_custom =
+                                            meta.is_some_and(|m| m.has_custom_title);
                                         let icon_col = if tab_exited {
                                             p.text_muted.linear_multiply(0.6)
                                         } else if is_active {
@@ -1443,12 +1686,27 @@ pub fn draw_chrome(
                                         } else {
                                             p.text_muted
                                         };
-                                        icons::draw_shell_icon(
-                                            ui.painter(),
-                                            egui::pos2(tab_rect.min.x + 14.0, tab_rect.center().y),
-                                            tab_kind,
-                                            icon_col,
-                                        );
+                                        if tab_agent
+                                            || tab_exited
+                                            || tab_state != AgentState::Idle
+                                        {
+                                            draw_status_dot(
+                                                &ctx,
+                                                ui.painter(),
+                                                egui::pos2(tab_rect.min.x + 14.0, tab_rect.center().y),
+                                                tab_state,
+                                                tab_unread,
+                                                tab_exited,
+                                                &p,
+                                            );
+                                        } else {
+                                            icons::draw_shell_icon(
+                                                ui.painter(),
+                                                egui::pos2(tab_rect.min.x + 14.0, tab_rect.center().y),
+                                                tab_kind,
+                                                icon_col,
+                                            );
+                                        }
 
                                         let close_rect = egui::Rect::from_center_size(
                                             egui::pos2(tab_rect.max.x - 14.0, tab_rect.center().y),
@@ -1484,16 +1742,26 @@ pub fn draw_chrome(
                                             close_clicked = c_resp.clicked();
                                         }
 
+                                        let title_right = if show_close {
+                                            close_rect.min.x - 3.0
+                                        } else {
+                                            tab_rect.max.x - 8.0
+                                        };
                                         let title_rect = egui::Rect::from_min_max(
-                                            egui::pos2(tab_rect.min.x + 28.0, tab_rect.min.y + 3.0),
-                                            egui::pos2(close_rect.min.x - 3.0, tab_rect.max.y - 3.0),
+                                            egui::pos2(tab_rect.min.x + 26.0, tab_rect.min.y + 3.0),
+                                            egui::pos2(title_right, tab_rect.max.y - 3.0),
                                         );
                                         let is_renaming = state
                                             .renaming_tab
                                             .as_ref()
-                                            .is_some_and(|(i, _, in_sb)| *i == idx && !*in_sb);
+                                            .is_some_and(|(w, i, _, in_sb)| {
+                                                *w == input.active_workspace
+                                                    && *i == idx
+                                                    && !*in_sb
+                                            });
                                         if is_renaming {
-                                            if let Some((_, ref mut buf, _)) = state.renaming_tab {
+                                            if let Some((_, _, ref mut buf, _)) = state.renaming_tab
+                                            {
                                                 let te_resp = ui.put(
                                                     title_rect,
                                                     egui::TextEdit::singleline(buf)
@@ -1502,8 +1770,9 @@ pub fn draw_chrome(
                                                 te_resp.request_focus();
                                                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                                                     let trimmed = buf.trim().to_string();
-                                                    actions.push(UiAction::RenameTab {
-                                                        idx,
+                                                    actions.push(UiAction::RenameTabInWorkspace {
+                                                        ws_idx: input.active_workspace,
+                                                        tab_idx: idx,
                                                         title: (!trimmed.is_empty())
                                                             .then_some(trimmed),
                                                     });
@@ -1515,16 +1784,27 @@ pub fn draw_chrome(
                                                 }
                                             }
                                         } else {
+                                            let base_title = meta
+                                                .map(|m| m.display_title.as_str())
+                                                .unwrap_or_else(|| tab.display_title());
                                             let raw_title = if tab_exited {
-                                                format!("{} · {}", tab.display_title(), tr.tab_exited)
+                                                format!("{base_title} · {}", tr.tab_exited)
                                             } else {
-                                                tab.display_title().to_string()
+                                                base_title.to_string()
                                             };
+                                            let t_font = egui::FontId::proportional(12.2);
+                                            let max_w = (title_right - title_rect.min.x).max(20.0);
+                                            let clipped = truncate_to_width(
+                                                ui.painter(),
+                                                &raw_title,
+                                                t_font.clone(),
+                                                max_w,
+                                            );
                                             ui.painter().text(
                                                 egui::pos2(title_rect.min.x, tab_rect.center().y),
                                                 egui::Align2::LEFT_CENTER,
-                                                truncate_label(&raw_title, 20),
-                                                egui::FontId::proportional(12.2),
+                                                clipped,
+                                                t_font,
                                                 if tab_exited {
                                                     p.text_muted.linear_multiply(0.8)
                                                 } else if is_active {
@@ -1543,6 +1823,7 @@ pub fn draw_chrome(
                                             actions.push(UiAction::CloseTab(idx));
                                         } else if resp.double_clicked() && !is_renaming {
                                             state.renaming_tab = Some((
+                                                input.active_workspace,
                                                 idx,
                                                 tab.display_title().to_string(),
                                                 false,
@@ -1555,9 +1836,11 @@ pub fn draw_chrome(
                                         resp.context_menu(|ui| {
                                             show_tab_context_menu(
                                                 ui,
+                                                input.active_workspace,
                                                 idx,
                                                 ws.tabs.len(),
                                                 &tab_title_owned,
+                                                tab_has_custom,
                                                 false,
                                                 tr,
                                                 state,
@@ -2252,7 +2535,7 @@ pub fn draw_chrome(
                     })
                     .show(ui, |ui| {
                         let modal_w = 660.0;
-                        let modal_h = 532.0;
+                        let modal_h = 586.0;
                         ui.set_width(modal_w);
                         ui.set_height(modal_h);
 
@@ -2791,6 +3074,102 @@ pub fn draw_chrome(
                                             ) {
                                                 actions.push(UiAction::ToggleRestoreSnapshot);
                                             }
+
+                                            ui.add_space(16.0);
+                                            ui.label(
+                                                RichText::new(tr.settings_agy_section)
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.add_space(6.0);
+                                            Frame::NONE
+                                                .fill(p.surface_card)
+                                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                                .corner_radius(CornerRadius::same(9))
+                                                .inner_margin(Margin::symmetric(12, 10))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.vertical(|ui| {
+                                                        ui.label(
+                                                            RichText::new(tr.settings_agy_title)
+                                                                .size(12.6)
+                                                                .color(p.text_primary),
+                                                        );
+                                                        ui.add_space(2.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(tr.settings_agy_sub)
+                                                                    .size(10.8)
+                                                                    .color(p.text_muted),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        ui.add_space(8.0);
+                                                        ui.horizontal(|ui| {
+                                                            let (badge_txt, badge_col) =
+                                                                if input.agy_hook_installed {
+                                                                    (
+                                                                        tr.settings_agy_installed_badge,
+                                                                        p.toast_fg,
+                                                                    )
+                                                                } else {
+                                                                    (
+                                                                        tr.settings_agy_not_installed_badge,
+                                                                        p.text_secondary,
+                                                                    )
+                                                                };
+                                                            ui.label(
+                                                                RichText::new(badge_txt)
+                                                                    .size(10.8)
+                                                                    .color(badge_col),
+                                                            );
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if input.agy_hook_installed {
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    tr.settings_agy_uninstall,
+                                                                                )
+                                                                                .min_size(Vec2::new(
+                                                                                    104.0, 28.0,
+                                                                                )),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            actions.push(
+                                                                                UiAction::UninstallAgyHook,
+                                                                            );
+                                                                        }
+                                                                    } else if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                RichText::new(
+                                                                                    tr.settings_agy_install,
+                                                                                )
+                                                                                .color(Color32::WHITE),
+                                                                            )
+                                                                            .fill(p.accent)
+                                                                            .stroke(Stroke::NONE)
+                                                                            .min_size(Vec2::new(
+                                                                                112.0, 28.0,
+                                                                            )),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        actions.push(
+                                                                            UiAction::InstallAgyHook,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    });
+                                                });
                                         }
                                     });
                             },
@@ -3317,11 +3696,24 @@ pub fn draw_chrome(
                                     continue;
                                 };
                                 let is_sel = i == sw_selected;
-                                let (tab_kind, tab_exited) = input
-                                    .tab_meta
-                                    .get(tab_idx)
-                                    .copied()
-                                    .unwrap_or((input.active_shell_kind, false));
+                                let active_ws_meta = input
+                                    .workspace_tabs_meta
+                                    .get(input.active_workspace)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let meta = active_ws_meta.get(tab_idx);
+                                let tab_kind = meta
+                                    .map(|m| m.shell_kind)
+                                    .unwrap_or(input.active_shell_kind);
+                                let tab_exited = meta.is_some_and(|m| m.exited);
+                                let tab_agent = meta.is_some_and(|m| m.is_agent);
+                                let tab_state = meta
+                                    .map(|m| m.agent_state)
+                                    .unwrap_or(AgentState::Idle);
+                                let tab_unread = meta.is_some_and(|m| m.unread_attention);
+                                let sw_title = meta
+                                    .map(|m| m.display_title.as_str())
+                                    .unwrap_or_else(|| tab.display_title());
                                 let icon_col = if tab_exited {
                                     p.text_muted.linear_multiply(0.6)
                                 } else {
@@ -3348,19 +3740,31 @@ pub fn draw_chrome(
                                                 Vec2::splat(16.0),
                                                 Sense::hover(),
                                             );
-                                            icons::draw_shell_icon(
-                                                ui.painter(),
-                                                ir.center(),
-                                                tab_kind,
-                                                icon_col,
-                                            );
+                                            if tab_agent
+                                                || tab_exited
+                                                || tab_state != AgentState::Idle
+                                            {
+                                                draw_status_dot(
+                                                    &ctx,
+                                                    ui.painter(),
+                                                    ir.center(),
+                                                    tab_state,
+                                                    tab_unread,
+                                                    tab_exited,
+                                                    &p,
+                                                );
+                                            } else {
+                                                icons::draw_shell_icon(
+                                                    ui.painter(),
+                                                    ir.center(),
+                                                    tab_kind,
+                                                    icon_col,
+                                                );
+                                            }
                                             ui.label(
-                                                RichText::new(truncate_label(
-                                                    tab.display_title(),
-                                                    28,
-                                                ))
-                                                .size(12.8)
-                                                .color(p.text_primary),
+                                                RichText::new(truncate_label(sw_title, 28))
+                                                    .size(12.8)
+                                                    .color(p.text_primary),
                                             );
                                             if tab_exited {
                                                 ui.label(
@@ -3639,46 +4043,162 @@ fn linear_segmented<T: Copy + PartialEq>(
 #[allow(clippy::too_many_arguments)]
 fn show_tab_context_menu(
     ui: &mut Ui,
+    ws_idx: usize,
     idx: usize,
     tab_count: usize,
     current_title: &str,
+    has_custom_title: bool,
     in_sidebar: bool,
     tr: &i18n::Strings,
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.set_min_width(188.0);
+    ui.set_min_width(196.0);
     if ui.button(tr.tab_new).clicked() {
-        actions.push(UiAction::NewTab(None));
+        actions.push(UiAction::NewTabInWorkspace {
+            ws_idx,
+            shell_id: None,
+        });
         ui.close();
     }
     if ui.button(tr.tab_duplicate).clicked() {
-        actions.push(UiAction::DuplicateTab(idx));
+        actions.push(UiAction::DuplicateTabInWorkspace {
+            ws_idx,
+            tab_idx: idx,
+        });
         ui.close();
     }
     if ui.button(tr.tab_rename).clicked() {
-        state.renaming_tab = Some((idx, current_title.to_string(), in_sidebar));
+        state.renaming_tab = Some((ws_idx, idx, current_title.to_string(), in_sidebar));
+        ui.close();
+    }
+    if has_custom_title && ui.button(tr.tab_reset_auto_title).clicked() {
+        actions.push(UiAction::RenameTabInWorkspace {
+            ws_idx,
+            tab_idx: idx,
+            title: None,
+        });
         ui.close();
     }
     ui.separator();
     if ui.button(tr.tab_close).clicked() {
-        actions.push(UiAction::CloseTab(idx));
+        actions.push(UiAction::CloseTabInWorkspace {
+            ws_idx,
+            tab_idx: idx,
+        });
         ui.close();
     }
     if ui
         .add_enabled(tab_count > 1, egui::Button::new(tr.tab_close_others))
         .clicked()
     {
-        actions.push(UiAction::CloseOtherTabs(idx));
+        actions.push(UiAction::CloseOtherTabsInWorkspace {
+            ws_idx,
+            keep_idx: idx,
+        });
         ui.close();
     }
     if ui
         .add_enabled(idx + 1 < tab_count, egui::Button::new(tr.tab_close_right))
         .clicked()
     {
-        actions.push(UiAction::CloseTabsToRight(idx));
+        actions.push(UiAction::CloseTabsToRightInWorkspace { ws_idx, idx });
         ui.close();
     }
+}
+
+fn draw_status_dot(
+    ctx: &Context,
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    state: AgentState,
+    unread: bool,
+    exited: bool,
+    p: &FluentPalette,
+) {
+    if exited || state == AgentState::Error {
+        let col = if exited {
+            Color32::from_rgb(232, 197, 116)
+        } else {
+            p.toast_err
+        };
+        painter.circle_filled(center, 3.3, col);
+        return;
+    }
+
+    match state {
+        AgentState::Running => {
+            let t = ctx.input(|i| i.time);
+            let pulse = (t * 4.2).sin() as f32 * 0.5 + 0.5;
+            let halo_alpha = (32.0 + pulse * 58.0) as u8;
+            let halo = Color32::from_rgba_unmultiplied(
+                p.accent.r(),
+                p.accent.g(),
+                p.accent.b(),
+                halo_alpha,
+            );
+            painter.circle_filled(center, 5.2 + pulse * 1.4, halo);
+            painter.circle_filled(center, 3.2, p.accent);
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        AgentState::WaitingApproval => {
+            let amber = Color32::from_rgb(238, 179, 72);
+            painter.circle_filled(
+                center,
+                5.8,
+                Color32::from_rgba_unmultiplied(amber.r(), amber.g(), amber.b(), 64),
+            );
+            painter.circle_filled(center, 3.3, amber);
+        }
+        AgentState::Completed if unread => {
+            let green = p.toast_fg;
+            painter.circle_filled(
+                center,
+                5.6,
+                Color32::from_rgba_unmultiplied(green.r(), green.g(), green.b(), 58),
+            );
+            painter.circle_filled(center, 3.3, green);
+        }
+        AgentState::Completed => {
+            painter.circle_filled(center, 2.8, p.toast_fg.linear_multiply(0.65));
+        }
+        AgentState::Idle => {
+            painter.circle_filled(center, 2.6, p.text_muted.linear_multiply(0.75));
+        }
+        AgentState::Error => {}
+    }
+}
+
+fn truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    max_w: f32,
+) -> String {
+    if text.is_empty() || max_w <= 8.0 {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let galley = painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE);
+        if galley.size().x <= max_w {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 fn icon_button(
@@ -3812,10 +4332,24 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             });
         }
-        let tab_meta: Vec<(ShellKind, bool)> = workspaces
-            .first()
-            .map(|w| vec![(ShellKind::Pwsh, false); w.tabs.len()])
-            .unwrap_or_default();
+        let workspace_tabs_meta: Vec<Vec<TabDisplayMeta>> = workspaces
+            .iter()
+            .map(|w| {
+                w.tabs
+                    .iter()
+                    .map(|t| TabDisplayMeta {
+                        display_title: t.display_title().to_string(),
+                        subtitle: "pwsh · aeterm".to_string(),
+                        shell_kind: ShellKind::Pwsh,
+                        is_agent: false,
+                        agent_state: AgentState::Idle,
+                        unread_attention: false,
+                        exited: false,
+                        has_custom_title: t.custom_title.is_some(),
+                    })
+                    .collect()
+            })
+            .collect();
         let mut out = None;
         let full = ctx.run_ui(raw, |ui| {
             out = Some(draw_chrome(
@@ -3833,7 +4367,7 @@ mod tests {
                     restore_snapshot: true,
                     maximized: false,
                     active_shell_kind: ShellKind::Pwsh,
-                    tab_meta: &tab_meta,
+                    workspace_tabs_meta: &workspace_tabs_meta,
                     active_cwd: r"C:\Projects\aeterm",
                     active_display_offset: 0,
                     config_path: r"C:\Users\demo\config.toml",
@@ -3848,6 +4382,7 @@ mod tests {
                     cursor_blink: true,
                     has_selection: false,
                     copy_on_select: false,
+                    agy_hook_installed: false,
                     language: LanguageConfig::Auto,
                     locale: UiLocale::EnUs,
                 },
@@ -3946,6 +4481,41 @@ mod tests {
         assert!(
             !ctx.is_pointer_over_egui(),
             "many tabs must not swallow terminal viewport"
+        );
+    }
+
+    #[test]
+    fn multiple_expanded_and_collapsed_workspaces_preserve_viewport() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        let mut state = UiState::default();
+        let theme = ThemeConfig::obsidian();
+
+        let mut ws1 = Workspace::new(
+            "aeterm",
+            PathBuf::from(r"C:\Projects\aeterm"),
+            Tab::new("左侧工具区优化", PaneId::new()),
+        );
+        ws1.push_tab(Tab::new("Fix IME cursor", PaneId::new()));
+
+        let mut ws2 = Workspace::new(
+            "api-server",
+            PathBuf::from(r"C:\Projects\api-server"),
+            Tab::new("Auth middleware", PaneId::new()),
+        );
+        ws2.push_tab(Tab::new("cargo test", PaneId::new()));
+
+        let layout_expanded =
+            run_chrome_frame(&ctx, &mut state, &[ws1.clone(), ws2.clone()], &theme, None);
+        assert!(layout_expanded.terminal_viewport_logical.x >= 230.0);
+        assert!(layout_expanded.terminal_viewport_logical.width > 900.0);
+
+        ws2.collapsed = true;
+        let layout_collapsed =
+            run_chrome_frame(&ctx, &mut state, &[ws1, ws2], &theme, None);
+        assert_eq!(
+            layout_expanded.terminal_viewport_logical,
+            layout_collapsed.terminal_viewport_logical
         );
     }
 }

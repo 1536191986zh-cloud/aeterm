@@ -274,6 +274,37 @@ pub fn draw_chevron_up(painter: &Painter, center: Pos2, color: Color32) {
     painter.line_segment([m, r], s);
 }
 
+pub fn draw_chevron_right(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    let t = Pos2::new(center.x - 1.4, center.y - 3.3);
+    let m = Pos2::new(center.x + 1.8, center.y);
+    let b = Pos2::new(center.x - 1.4, center.y + 3.3);
+    painter.line_segment([t, m], s);
+    painter.line_segment([m, b], s);
+}
+
+pub fn draw_folder_plus(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.15, color);
+    let l = center.x - 5.5;
+    let r = center.x + 5.5;
+    let t = center.y - 3.5;
+    let b = center.y + 4.0;
+    let pts = [
+        Pos2::new(l, b),
+        Pos2::new(l, t - 0.8),
+        Pos2::new(l + 4.0, t - 0.8),
+        Pos2::new(l + 5.4, t + 0.8),
+        Pos2::new(r, t + 0.8),
+        Pos2::new(r, b),
+    ];
+    for i in 0..pts.len() {
+        painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
+    }
+    let pc = Pos2::new(center.x + 0.2, center.y + 0.9);
+    painter.line_segment([Pos2::new(pc.x - 2.0, pc.y), Pos2::new(pc.x + 2.0, pc.y)], s);
+    painter.line_segment([Pos2::new(pc.x, pc.y - 2.0), Pos2::new(pc.x, pc.y + 2.0)], s);
+}
+
 pub fn draw_sidebar_toggle(painter: &Painter, center: Pos2, color: Color32, open: bool) {
     let s = Stroke::new(1.15, color);
     let r = Rect::from_center_size(center, egui::vec2(13.0, 10.5));
@@ -309,7 +340,6 @@ pub fn draw_settings(painter: &Painter, center: Pos2, color: Color32) {
     }
 }
 
-#[allow(dead_code)]
 pub fn draw_palette(painter: &Painter, center: Pos2, color: Color32) {
     let s = Stroke::new(1.2, color);
     painter.line_segment(

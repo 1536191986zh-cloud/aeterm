@@ -35,6 +35,8 @@ pub struct SingleWorkspaceSnapshot {
     pub name: String,
     pub root_dir: PathBuf,
     pub active_tab: usize,
+    #[serde(default)]
+    pub collapsed: bool,
     pub tabs: Vec<TabSnapshot>,
 }
 
@@ -129,6 +131,7 @@ fn migrate_v1(legacy: LegacyWorkspaceSnapshotV1) -> WorkspaceSnapshot {
                 name: ws.name,
                 root_dir: ws.root_dir,
                 active_tab: migrated_active_tab,
+                collapsed: false,
                 tabs,
             }
         })
@@ -232,6 +235,7 @@ mod tests {
                 name: "aeterm".into(),
                 root_dir: PathBuf::from(r"C:\Projects\aeterm"),
                 active_tab: 0,
+                collapsed: true,
                 tabs: vec![TabSnapshot {
                     id: TabId::new(),
                     title: "pwsh".into(),
@@ -252,10 +256,48 @@ mod tests {
         assert_eq!(loaded.version, 2);
         assert_eq!(loaded.workspaces.len(), 1);
         assert_eq!(loaded.workspaces[0].name, "aeterm");
+        assert!(loaded.workspaces[0].collapsed);
         assert_eq!(
             loaded.workspaces[0].tabs[0].custom_title.as_deref(),
             Some("Backend API")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_snapshot_v2_without_collapsed_defaults_to_false() {
+        let dir = std::env::temp_dir().join(format!("aeterm-snap-v2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("snapshot.json");
+        let ws_id = WorkspaceId::new().0;
+        let tab_id = TabId::new().0;
+        let pane_id = PaneId::new().0;
+
+        let v2_json = serde_json::json!({
+            "version": 2,
+            "active_workspace": 0,
+            "workspaces": [{
+                "id": ws_id,
+                "name": "demo",
+                "root_dir": "C:\\Projects\\aeterm",
+                "active_tab": 0,
+                "tabs": [{
+                    "id": tab_id,
+                    "title": "pwsh",
+                    "pane": {
+                        "id": pane_id,
+                        "shell_id": "pwsh",
+                        "cwd": "C:\\Projects\\aeterm",
+                        "title": "pwsh",
+                        "scrollback_tail": []
+                    }
+                }]
+            }]
+        });
+
+        std::fs::write(&path, serde_json::to_vec_pretty(&v2_json).unwrap()).expect("write v2");
+        let loaded = load_snapshot(&path).expect("load v2 snapshot");
+        assert!(!loaded.workspaces[0].collapsed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
