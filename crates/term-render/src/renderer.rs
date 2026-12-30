@@ -35,6 +35,7 @@ pub struct PaneRenderInput<'a> {
     pub cursor_blink_visible: bool,
     pub search_matches: &'a [SearchMatch],
     pub active_search_match: Option<usize>,
+    pub hovered_link: Option<(i32, usize, usize)>,
     pub scrollbar_hover: bool,
 }
 
@@ -505,27 +506,60 @@ impl TerminalRenderer {
                 }
             }
 
-            // Sleek Windows 11 overlay scrollbar when scrollback history exists.
+            // Hovered link underline (Ctrl+Hover on URL or local path)
+            if let Some((link_line, start_col, end_col)) = pane.hovered_link {
+                let vis_row = link_line + display_offset;
+                if vis_row >= 0 && vis_row < rows as i32 && end_col > start_col {
+                    let py = origin_y + vis_row as f32 * metrics.height;
+                    let px = origin_x + start_col as f32 * metrics.width;
+                    let w = (end_col - start_col) as f32 * metrics.width;
+                    self.scratch.push(solid(
+                        px,
+                        py + metrics.height - 2.0,
+                        w,
+                        1.5,
+                        rgba(cursor_col_rgb, 0.95),
+                    ));
+                }
+            }
+
+            // Sleek overlay scrollbar when scrollback history exists.
             if pane.snapshot.history_size > 0 {
                 let total = (pane.snapshot.history_size + pane.snapshot.rows) as f32;
-                let track_h = (pane.rect.height - 8.0).max(16.0);
+                let track_h = (pane.rect.height - 12.0).max(16.0);
                 let thumb_h = ((pane.snapshot.rows as f32 / total) * track_h)
-                    .clamp(24.0, track_h);
+                    .clamp(28.0, track_h);
                 let ratio = pane.snapshot.display_offset as f32
                     / pane.snapshot.history_size.max(1) as f32;
-                let thumb_y = pane.rect.y + 4.0 + (1.0 - ratio) * (track_h - thumb_h);
-                let bar_w = if pane.scrollbar_hover || pane.snapshot.display_offset > 0 {
-                    6.0
+                let thumb_y = pane.rect.y + 6.0 + (1.0 - ratio) * (track_h - thumb_h);
+                let bar_w = if pane.scrollbar_hover {
+                    7.0
+                } else if pane.snapshot.display_offset > 0 {
+                    5.0
                 } else {
                     4.0
                 };
-                let bar_x = pane.rect.x + pane.rect.width - bar_w - 3.0;
+                let bar_x = pane.rect.x + pane.rect.width - bar_w - 4.0;
+                if pane.scrollbar_hover {
+                    let track_col = if theme.is_light() {
+                        [0.0, 0.0, 0.0, 0.06]
+                    } else {
+                        [1.0, 1.0, 1.0, 0.08]
+                    };
+                    self.scratch.push(solid(
+                        bar_x - 2.0,
+                        pane.rect.y + 4.0,
+                        bar_w + 4.0,
+                        (pane.rect.height - 8.0).max(16.0),
+                        track_col,
+                    ));
+                }
                 let bar_alpha = if pane.scrollbar_hover {
-                    0.55
+                    0.62
                 } else if pane.snapshot.display_offset > 0 {
-                    0.38
+                    0.42
                 } else {
-                    0.20
+                    0.18
                 };
                 let bar_col = if theme.is_light() {
                     [0.0, 0.0, 0.0, bar_alpha]
@@ -533,34 +567,6 @@ impl TerminalRenderer {
                     [1.0, 1.0, 1.0, bar_alpha]
                 };
                 self.scratch.push(solid(bar_x, thumb_y, bar_w, thumb_h, bar_col));
-            }
-
-            // Subtle hairline border + top accent bar indicating focused pane when split.
-            if panes.len() > 1 {
-                let border_color = if pane.focused {
-                    rgba(cursor_col_rgb, 0.55)
-                } else if theme.is_light() {
-                    [0.0, 0.0, 0.0, 0.12]
-                } else {
-                    [1.0, 1.0, 1.0, 0.08]
-                };
-                self.push_rect_outline(
-                    pane.rect.x,
-                    pane.rect.y,
-                    pane.rect.width,
-                    pane.rect.height,
-                    1.0,
-                    border_color,
-                );
-                if pane.focused {
-                    self.scratch.push(solid(
-                        pane.rect.x,
-                        pane.rect.y,
-                        pane.rect.width,
-                        2.0,
-                        rgba(cursor_col_rgb, 0.85),
-                    ));
-                }
             }
 
             let end = self.scratch.len() as u32;

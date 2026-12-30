@@ -47,23 +47,6 @@ impl Default for PaneId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SplitDirection {
-    /// Side-by-side (left | right).
-    Horizontal,
-    /// Stacked (top / bottom).
-    Vertical,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavDirection {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -92,245 +75,25 @@ impl Rect {
 }
 
 #[derive(Debug, Clone)]
-pub struct DividerHit {
-    /// Path of child branches from root (`false` = first, `true` = second).
-    pub path: Vec<bool>,
-    pub direction: SplitDirection,
-    pub rect: Rect,
-    /// Full parent bounds used to compute ratio during drag.
-    pub container: Rect,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SplitNode {
-    Leaf(PaneId),
-    Split {
-        direction: SplitDirection,
-        ratio: f32,
-        first: Box<SplitNode>,
-        second: Box<SplitNode>,
-    },
-}
-
-impl SplitNode {
-    pub fn leaf_ids(&self) -> Vec<PaneId> {
-        let mut out = Vec::new();
-        self.collect_leaves(&mut out);
-        out
-    }
-
-    fn collect_leaves(&self, out: &mut Vec<PaneId>) {
-        match self {
-            SplitNode::Leaf(id) => out.push(*id),
-            SplitNode::Split { first, second, .. } => {
-                first.collect_leaves(out);
-                second.collect_leaves(out);
-            }
-        }
-    }
-
-    pub fn split_pane(&mut self, target: PaneId, direction: SplitDirection, new_pane: PaneId) -> bool {
-        match self {
-            SplitNode::Leaf(id) if *id == target => {
-                let existing = *id;
-                *self = SplitNode::Split {
-                    direction,
-                    ratio: 0.5,
-                    first: Box::new(SplitNode::Leaf(existing)),
-                    second: Box::new(SplitNode::Leaf(new_pane)),
-                };
-                true
-            }
-            SplitNode::Leaf(_) => false,
-            SplitNode::Split { first, second, .. } => {
-                first.split_pane(target, direction, new_pane)
-                    || second.split_pane(target, direction, new_pane)
-            }
-        }
-    }
-
-    /// Removes `target` from the tree, collapsing its parent split.
-    /// Returns `Some(replacement_focus_pane)` if `target` was removed.
-    pub fn close_pane(&mut self, target: PaneId) -> Option<PaneId> {
-        match self {
-            SplitNode::Leaf(_) => None,
-            SplitNode::Split { first, second, .. } => {
-                if matches!(first.as_ref(), SplitNode::Leaf(id) if *id == target) {
-                    let survivor = (*second).clone();
-                    let next = survivor.leaf_ids().into_iter().next();
-                    *self = *survivor;
-                    return next;
-                }
-                if matches!(second.as_ref(), SplitNode::Leaf(id) if *id == target) {
-                    let survivor = (*first).clone();
-                    let next = survivor.leaf_ids().into_iter().next();
-                    *self = *survivor;
-                    return next;
-                }
-                first
-                    .close_pane(target)
-                    .or_else(|| second.close_pane(target))
-            }
-        }
-    }
-
-    pub fn set_split_ratio(&mut self, path: &[bool], ratio: f32) -> bool {
-        match (self, path.split_first()) {
-            (SplitNode::Split { ratio: r, .. }, None) => {
-                *r = ratio.clamp(0.15, 0.85);
-                true
-            }
-            (SplitNode::Split { first, second, .. }, Some((&go_second, rest))) => {
-                if go_second {
-                    second.set_split_ratio(rest, ratio)
-                } else {
-                    first.set_split_ratio(rest, ratio)
-                }
-            }
-            _ => false,
-        }
-    }
-
-    pub fn compute_layout(
-        &self,
-        bounds: Rect,
-        divider_px: f32,
-    ) -> (Vec<(PaneId, Rect)>, Vec<DividerHit>) {
-        let mut panes = Vec::new();
-        let mut dividers = Vec::new();
-        let mut path = Vec::new();
-        self.layout_rec(bounds, divider_px, &mut path, &mut panes, &mut dividers);
-        (panes, dividers)
-    }
-
-    fn layout_rec(
-        &self,
-        bounds: Rect,
-        divider_px: f32,
-        path: &mut Vec<bool>,
-        panes: &mut Vec<(PaneId, Rect)>,
-        dividers: &mut Vec<DividerHit>,
-    ) {
-        match self {
-            SplitNode::Leaf(id) => panes.push((*id, bounds)),
-            SplitNode::Split {
-                direction,
-                ratio,
-                first,
-                second,
-            } => {
-                let ratio = ratio.clamp(0.15, 0.85);
-                let (r1, r2, div_rect) = match direction {
-                    SplitDirection::Horizontal => {
-                        let gap = divider_px.min(bounds.width * 0.2);
-                        let avail = (bounds.width - gap).max(0.0);
-                        let w1 = (avail * ratio).round();
-                        let w2 = (avail - w1).max(0.0);
-                        (
-                            Rect::new(bounds.x, bounds.y, w1, bounds.height),
-                            Rect::new(bounds.x + w1 + gap, bounds.y, w2, bounds.height),
-                            Rect::new(bounds.x + w1, bounds.y, gap.max(1.0), bounds.height),
-                        )
-                    }
-                    SplitDirection::Vertical => {
-                        let gap = divider_px.min(bounds.height * 0.2);
-                        let avail = (bounds.height - gap).max(0.0);
-                        let h1 = (avail * ratio).round();
-                        let h2 = (avail - h1).max(0.0);
-                        (
-                            Rect::new(bounds.x, bounds.y, bounds.width, h1),
-                            Rect::new(bounds.x, bounds.y + h1 + gap, bounds.width, h2),
-                            Rect::new(bounds.x, bounds.y + h1, bounds.width, gap.max(1.0)),
-                        )
-                    }
-                };
-                dividers.push(DividerHit {
-                    path: path.clone(),
-                    direction: *direction,
-                    rect: div_rect,
-                    container: bounds,
-                });
-                path.push(false);
-                first.layout_rec(r1, divider_px, path, panes, dividers);
-                path.pop();
-                path.push(true);
-                second.layout_rec(r2, divider_px, path, panes, dividers);
-                path.pop();
-            }
-        }
-    }
-
-    pub fn focus_direction(
-        &self,
-        bounds: Rect,
-        divider_px: f32,
-        current: PaneId,
-        dir: NavDirection,
-    ) -> Option<PaneId> {
-        let (rects, _) = self.compute_layout(bounds, divider_px);
-        let current_rect = rects.iter().find(|(id, _)| *id == current)?.1;
-        let (cx, cy) = current_rect.center();
-
-        rects
-            .into_iter()
-            .filter(|(id, r)| {
-                if *id == current {
-                    return false;
-                }
-                let (nx, ny) = r.center();
-                match dir {
-                    NavDirection::Left => nx < cx - 1.0,
-                    NavDirection::Right => nx > cx + 1.0,
-                    NavDirection::Up => ny < cy - 1.0,
-                    NavDirection::Down => ny > cy + 1.0,
-                }
-            })
-            .min_by(|(_, a), (_, b)| {
-                let da = score_distance(current_rect, *a, dir);
-                let db = score_distance(current_rect, *b, dir);
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(id, _)| id)
-    }
-}
-
-fn score_distance(from: Rect, to: Rect, dir: NavDirection) -> f32 {
-    let (fx, fy) = from.center();
-    let (tx, ty) = to.center();
-    let dx = (tx - fx).abs();
-    let dy = (ty - fy).abs();
-    match dir {
-        NavDirection::Left | NavDirection::Right => dx + dy * 2.0,
-        NavDirection::Up | NavDirection::Down => dy + dx * 2.0,
-    }
-}
-
-#[derive(Debug, Clone)]
 pub struct Tab {
     pub id: TabId,
     pub title: String,
     pub custom_title: Option<String>,
-    pub root: SplitNode,
-    pub active_pane: PaneId,
+    pub pane_id: PaneId,
 }
 
 impl Tab {
-    pub fn new(title: impl Into<String>, initial_pane: PaneId) -> Self {
+    pub fn new(title: impl Into<String>, pane_id: PaneId) -> Self {
         Self {
             id: TabId::new(),
             title: title.into(),
             custom_title: None,
-            root: SplitNode::Leaf(initial_pane),
-            active_pane: initial_pane,
+            pane_id,
         }
     }
 
     pub fn display_title(&self) -> &str {
         self.custom_title.as_deref().unwrap_or(&self.title)
-    }
-
-    pub fn pane_ids(&self) -> Vec<PaneId> {
-        self.root.leaf_ids()
     }
 }
 
@@ -341,16 +104,50 @@ pub struct Workspace {
     pub root_dir: PathBuf,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
+    pub mru_tabs: Vec<TabId>,
 }
 
 impl Workspace {
     pub fn new(name: impl Into<String>, root_dir: PathBuf, initial_tab: Tab) -> Self {
+        let mru_tabs = vec![initial_tab.id];
         Self {
             id: WorkspaceId::new(),
             name: name.into(),
             root_dir,
             tabs: vec![initial_tab],
             active_tab: 0,
+            mru_tabs,
+        }
+    }
+
+    pub fn from_parts(
+        id: WorkspaceId,
+        name: impl Into<String>,
+        root_dir: PathBuf,
+        tabs: Vec<Tab>,
+        active_tab: usize,
+    ) -> Self {
+        let active_tab = if tabs.is_empty() {
+            0
+        } else {
+            active_tab.min(tabs.len() - 1)
+        };
+        let mut mru_tabs = Vec::with_capacity(tabs.len());
+        if let Some(active) = tabs.get(active_tab) {
+            mru_tabs.push(active.id);
+        }
+        for tab in &tabs {
+            if !mru_tabs.contains(&tab.id) {
+                mru_tabs.push(tab.id);
+            }
+        }
+        Self {
+            id,
+            name: name.into(),
+            root_dir,
+            tabs,
+            active_tab,
+            mru_tabs,
         }
     }
 
@@ -362,8 +159,111 @@ impl Workspace {
         self.tabs.get_mut(self.active_tab)
     }
 
-    pub fn total_panes(&self) -> usize {
-        self.tabs.iter().map(|t| t.pane_ids().len()).sum()
+    pub fn tab_index_by_id(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    pub fn touch_mru(&mut self, id: TabId) {
+        self.mru_tabs.retain(|&tid| tid != id && self.tabs.iter().any(|t| t.id == tid));
+        if self.tabs.iter().any(|t| t.id == id) {
+            self.mru_tabs.insert(0, id);
+        }
+        for tab in &self.tabs {
+            if !self.mru_tabs.contains(&tab.id) {
+                self.mru_tabs.push(tab.id);
+            }
+        }
+    }
+
+    pub fn mru_order(&self) -> Vec<TabId> {
+        let mut out = Vec::with_capacity(self.tabs.len());
+        for &tid in &self.mru_tabs {
+            if self.tabs.iter().any(|t| t.id == tid) && !out.contains(&tid) {
+                out.push(tid);
+            }
+        }
+        for tab in &self.tabs {
+            if !out.contains(&tab.id) {
+                out.push(tab.id);
+            }
+        }
+        out
+    }
+
+    pub fn push_tab(&mut self, tab: Tab) {
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.touch_mru(id);
+    }
+
+    pub fn insert_tab(&mut self, idx: usize, tab: Tab) {
+        let id = tab.id;
+        let insert_at = idx.min(self.tabs.len());
+        self.tabs.insert(insert_at, tab);
+        self.active_tab = insert_at;
+        self.touch_mru(id);
+    }
+
+    pub fn select_tab(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
+        }
+        self.active_tab = idx;
+        let id = self.tabs[idx].id;
+        self.touch_mru(id);
+        true
+    }
+
+    pub fn select_tab_by_id(&mut self, id: TabId) -> bool {
+        let Some(idx) = self.tab_index_by_id(id) else {
+            return false;
+        };
+        self.select_tab(idx)
+    }
+
+    pub fn remove_tab(&mut self, idx: usize) -> Option<Tab> {
+        if idx >= self.tabs.len() {
+            return None;
+        }
+        let was_active = idx == self.active_tab;
+        let prev_active_id = self.current_tab().map(|t| t.id);
+        let removed = self.tabs.remove(idx);
+        self.mru_tabs.retain(|&tid| tid != removed.id);
+
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+        } else if was_active {
+            let next_idx = self
+                .mru_tabs
+                .iter()
+                .find_map(|&tid| self.tab_index_by_id(tid))
+                .unwrap_or_else(|| idx.min(self.tabs.len() - 1));
+            self.active_tab = next_idx;
+            let next_id = self.tabs[next_idx].id;
+            self.touch_mru(next_id);
+        } else {
+            self.active_tab = prev_active_id
+                .and_then(|id| self.tab_index_by_id(id))
+                .unwrap_or(0);
+        }
+
+        Some(removed)
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let active_id = self.current_tab().map(|t| t.id);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(id) = active_id {
+            if let Some(idx) = self.tab_index_by_id(id) {
+                self.active_tab = idx;
+            }
+        }
+        true
     }
 }
 
@@ -371,28 +271,82 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    fn make_tab(name: &str) -> Tab {
+        Tab::new(name, PaneId::new())
+    }
+
     #[test]
-    fn split_close_and_ratio_work() {
-        let p1 = PaneId::new();
-        let p2 = PaneId::new();
-        let p3 = PaneId::new();
-        let mut root = SplitNode::Leaf(p1);
-        assert!(root.split_pane(p1, SplitDirection::Horizontal, p2));
-        assert!(root.split_pane(p2, SplitDirection::Vertical, p3));
-        assert_eq!(root.leaf_ids(), vec![p1, p2, p3]);
+    fn mru_order_and_select_updates_stack() {
+        let t1 = make_tab("t1");
+        let t2 = make_tab("t2");
+        let t3 = make_tab("t3");
+        let (id1, id2, id3) = (t1.id, t2.id, t3.id);
 
-        let bounds = Rect::new(0.0, 0.0, 1000.0, 600.0);
-        assert!(root.set_split_ratio(&[], 0.3));
-        let (rects, divs) = root.compute_layout(bounds, 4.0);
-        assert_eq!(rects.len(), 3);
-        assert_eq!(divs.len(), 2);
+        let mut ws = Workspace::new("ws", PathBuf::from("."), t1);
+        ws.push_tab(t2);
+        ws.push_tab(t3);
+        assert_eq!(ws.active_tab, 2);
+        assert_eq!(ws.mru_order(), vec![id3, id2, id1]);
+
+        assert!(ws.select_tab(0));
+        assert_eq!(ws.active_tab, 0);
+        assert_eq!(ws.mru_order(), vec![id1, id3, id2]);
+    }
+
+    #[test]
+    fn remove_active_tab_falls_back_to_next_mru() {
+        let t1 = make_tab("t1");
+        let t2 = make_tab("t2");
+        let t3 = make_tab("t3");
+        let (id1, id2, id3) = (t1.id, t2.id, t3.id);
+
+        let mut ws = Workspace::new("ws", PathBuf::from("."), t1);
+        ws.push_tab(t2);
+        ws.push_tab(t3);
+        ws.select_tab(0); // MRU: [t1, t3, t2]
+
+        let removed = ws.remove_tab(0).expect("removed t1");
+        assert_eq!(removed.id, id1);
+        assert_eq!(ws.current_tab().map(|t| t.id), Some(id3));
+        assert_eq!(ws.mru_order(), vec![id3, id2]);
+    }
+
+    #[test]
+    fn remove_inactive_tab_preserves_active_tab() {
+        let t1 = make_tab("t1");
+        let t2 = make_tab("t2");
+        let t3 = make_tab("t3");
+        let (id1, id3) = (t1.id, t3.id);
+
+        let mut ws = Workspace::new("ws", PathBuf::from("."), t1);
+        ws.push_tab(t2);
+        ws.push_tab(t3); // active is t3 (index 2)
+
+        ws.remove_tab(0); // remove t1 before active
+        assert_eq!(ws.active_tab, 1);
+        assert_eq!(ws.current_tab().map(|t| t.id), Some(id3));
+        assert_ne!(ws.current_tab().map(|t| t.id), Some(id1));
+    }
+
+    #[test]
+    fn move_tab_reorders_and_tracks_active_tab_and_mru() {
+        let t1 = make_tab("t1");
+        let t2 = make_tab("t2");
+        let t3 = make_tab("t3");
+        let (id1, id2, id3) = (t1.id, t2.id, t3.id);
+
+        let mut ws = Workspace::new("ws", PathBuf::from("."), t1);
+        ws.push_tab(t2);
+        ws.push_tab(t3);
+        ws.select_tab(0); // active t1, MRU [t1, t3, t2]
+
+        assert!(ws.move_tab(0, 2));
         assert_eq!(
-            root.focus_direction(bounds, 4.0, p1, NavDirection::Right),
-            Some(p2)
+            ws.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![id2, id3, id1]
         );
-
-        let next = root.close_pane(p2);
-        assert_eq!(next, Some(p3));
-        assert_eq!(root.leaf_ids(), vec![p1, p3]);
+        assert_eq!(ws.active_tab, 2);
+        assert_eq!(ws.current_tab().map(|t| t.id), Some(id1));
+        assert_eq!(ws.mru_order(), vec![id1, id3, id2]);
     }
 }

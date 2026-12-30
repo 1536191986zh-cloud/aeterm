@@ -1,4 +1,4 @@
-use crate::layout::{PaneId, SplitDirection, SplitNode, TabId, WorkspaceId};
+use crate::layout::{PaneId, TabId, WorkspaceId};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -14,44 +14,12 @@ pub struct PaneSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SplitNodeSnapshot {
-    Leaf(PaneSnapshot),
-    Split {
-        direction: SplitDirection,
-        ratio: f32,
-        first: Box<SplitNodeSnapshot>,
-        second: Box<SplitNodeSnapshot>,
-    },
-}
-
-impl SplitNodeSnapshot {
-    pub fn from_tree<F>(node: &SplitNode, pane_info: &F) -> Self
-    where
-        F: Fn(PaneId) -> PaneSnapshot,
-    {
-        match node {
-            SplitNode::Leaf(id) => SplitNodeSnapshot::Leaf(pane_info(*id)),
-            SplitNode::Split {
-                direction,
-                ratio,
-                first,
-                second,
-            } => SplitNodeSnapshot::Split {
-                direction: *direction,
-                ratio: *ratio,
-                first: Box::new(Self::from_tree(first, pane_info)),
-                second: Box::new(Self::from_tree(second, pane_info)),
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabSnapshot {
     pub id: TabId,
     pub title: String,
-    pub root: SplitNodeSnapshot,
-    pub active_pane: PaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
+    pub pane: PaneSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +36,109 @@ pub struct SingleWorkspaceSnapshot {
     pub root_dir: PathBuf,
     pub active_tab: usize,
     pub tabs: Vec<TabSnapshot>,
+}
+
+// Legacy v1 snapshot format kept strictly for migrating split-node trees into flat tabs.
+#[derive(Deserialize)]
+struct LegacyWorkspaceSnapshotV1 {
+    active_workspace: usize,
+    workspaces: Vec<LegacySingleWorkspaceSnapshotV1>,
+}
+
+#[derive(Deserialize)]
+struct LegacySingleWorkspaceSnapshotV1 {
+    id: WorkspaceId,
+    name: String,
+    root_dir: PathBuf,
+    active_tab: usize,
+    tabs: Vec<LegacyTabSnapshotV1>,
+}
+
+#[derive(Deserialize)]
+struct LegacyTabSnapshotV1 {
+    id: TabId,
+    title: String,
+    root: LegacySplitNodeV1,
+    active_pane: PaneId,
+}
+
+#[derive(Deserialize)]
+enum LegacySplitNodeV1 {
+    Leaf(PaneSnapshot),
+    Split {
+        first: Box<LegacySplitNodeV1>,
+        second: Box<LegacySplitNodeV1>,
+    },
+}
+
+impl LegacySplitNodeV1 {
+    fn collect_leaves(self, out: &mut Vec<PaneSnapshot>) {
+        match self {
+            LegacySplitNodeV1::Leaf(p) => out.push(p),
+            LegacySplitNodeV1::Split { first, second } => {
+                first.collect_leaves(out);
+                second.collect_leaves(out);
+            }
+        }
+    }
+}
+
+fn migrate_v1(legacy: LegacyWorkspaceSnapshotV1) -> WorkspaceSnapshot {
+    let workspaces = legacy
+        .workspaces
+        .into_iter()
+        .map(|ws| {
+            let active_legacy_tab = ws.active_tab;
+            let mut tabs = Vec::new();
+            let mut migrated_active_tab = 0usize;
+
+            for (t_idx, legacy_tab) in ws.tabs.into_iter().enumerate() {
+                let mut leaves = Vec::new();
+                legacy_tab.root.collect_leaves(&mut leaves);
+                for (l_idx, pane) in leaves.into_iter().enumerate() {
+                    if t_idx == active_legacy_tab && pane.id == legacy_tab.active_pane {
+                        migrated_active_tab = tabs.len();
+                    }
+                    let id = if l_idx == 0 {
+                        legacy_tab.id
+                    } else {
+                        TabId::new()
+                    };
+                    let title = if l_idx == 0 || pane.title.trim().is_empty() {
+                        legacy_tab.title.clone()
+                    } else {
+                        pane.title.clone()
+                    };
+                    tabs.push(TabSnapshot {
+                        id,
+                        title,
+                        custom_title: None,
+                        pane,
+                    });
+                }
+            }
+
+            if !tabs.is_empty() {
+                migrated_active_tab = migrated_active_tab.min(tabs.len() - 1);
+            } else {
+                migrated_active_tab = 0;
+            }
+
+            SingleWorkspaceSnapshot {
+                id: ws.id,
+                name: ws.name,
+                root_dir: ws.root_dir,
+                active_tab: migrated_active_tab,
+                tabs,
+            }
+        })
+        .collect();
+
+    WorkspaceSnapshot {
+        version: 2,
+        active_workspace: legacy.active_workspace,
+        workspaces,
+    }
 }
 
 /// Atomically writes workspace layout & scrollback snapshot to disk via temp file + rename.
@@ -121,30 +192,24 @@ pub fn infer_workspace_name(dir: &Path) -> String {
     }
 }
 
-fn heal_split_node(node: &mut SplitNodeSnapshot) {
-    match node {
-        SplitNodeSnapshot::Leaf(ps) => {
-            ps.cwd = sanitize_dir_path(&ps.cwd.to_string_lossy());
-            ps.scrollback_tail
-                .retain(|line| line.trim() != SNAPSHOT_RESTORED_MARKER);
-        }
-        SplitNodeSnapshot::Split { first, second, .. } => {
-            heal_split_node(first);
-            heal_split_node(second);
-        }
-    }
+fn heal_pane(ps: &mut PaneSnapshot) {
+    ps.cwd = sanitize_dir_path(&ps.cwd.to_string_lossy());
+    ps.scrollback_tail
+        .retain(|line| line.trim() != SNAPSHOT_RESTORED_MARKER);
 }
 
 pub fn load_snapshot(path: &Path) -> Option<WorkspaceSnapshot> {
     let raw = std::fs::read(path).ok()?;
-    let mut snap: WorkspaceSnapshot = serde_json::from_slice(&raw).ok()?;
+    let mut snap: WorkspaceSnapshot = serde_json::from_slice(&raw)
+        .or_else(|_| serde_json::from_slice::<LegacyWorkspaceSnapshotV1>(&raw).map(migrate_v1))
+        .ok()?;
     if snap.workspaces.is_empty() {
         return None;
     }
     for ws in &mut snap.workspaces {
         ws.root_dir = sanitize_dir_path(&ws.root_dir.to_string_lossy());
         for tab in &mut ws.tabs {
-            heal_split_node(&mut tab.root);
+            heal_pane(&mut tab.pane);
         }
     }
     Some(snap)
@@ -160,7 +225,7 @@ mod tests {
         let path = dir.join("snapshot.json");
         let pane_id = PaneId::new();
         let snap = WorkspaceSnapshot {
-            version: 1,
+            version: 2,
             active_workspace: 0,
             workspaces: vec![SingleWorkspaceSnapshot {
                 id: WorkspaceId::new(),
@@ -170,22 +235,27 @@ mod tests {
                 tabs: vec![TabSnapshot {
                     id: TabId::new(),
                     title: "pwsh".into(),
-                    root: SplitNodeSnapshot::Leaf(PaneSnapshot {
+                    custom_title: Some("Backend API".into()),
+                    pane: PaneSnapshot {
                         id: pane_id,
                         shell_id: "pwsh".into(),
                         cwd: PathBuf::from(r"D:\zh_project\aeterm"),
                         title: "pwsh".into(),
                         scrollback_tail: vec!["hello".into()],
-                    }),
-                    active_pane: pane_id,
+                    },
                 }],
             }],
         };
 
         save_snapshot(&path, &snap).expect("save snapshot");
         let loaded = load_snapshot(&path).expect("load snapshot");
+        assert_eq!(loaded.version, 2);
         assert_eq!(loaded.workspaces.len(), 1);
         assert_eq!(loaded.workspaces[0].name, "aeterm");
+        assert_eq!(
+            loaded.workspaces[0].tabs[0].custom_title.as_deref(),
+            Some("Backend API")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -212,48 +282,69 @@ mod tests {
     }
 
     #[test]
-    fn load_snapshot_heals_quoted_paths_and_markers() {
-        let dir = std::env::temp_dir().join(format!("aeterm-snap-heal-{}", uuid::Uuid::new_v4()));
+    fn load_snapshot_migrates_legacy_v1_split_and_heals_paths() {
+        let dir = std::env::temp_dir().join(format!("aeterm-snap-v1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("snapshot.json");
-        let pane_id = PaneId::new();
-        let snap = WorkspaceSnapshot {
-            version: 1,
-            active_workspace: 0,
-            workspaces: vec![SingleWorkspaceSnapshot {
-                id: WorkspaceId::new(),
-                name: "demo".into(),
-                root_dir: PathBuf::from(r#""D:\zh_project\aeterm""#),
-                active_tab: 0,
-                tabs: vec![TabSnapshot {
-                    id: TabId::new(),
-                    title: "pwsh".into(),
-                    root: SplitNodeSnapshot::Leaf(PaneSnapshot {
-                        id: pane_id,
-                        shell_id: "pwsh".into(),
-                        cwd: PathBuf::from(r#""D:\zh_project\aeterm""#),
-                        title: "pwsh".into(),
-                        scrollback_tail: vec![
-                            "line1".into(),
-                            SNAPSHOT_RESTORED_MARKER.into(),
-                            "line2".into(),
-                        ],
-                    }),
-                    active_pane: pane_id,
-                }],
-            }],
-        };
+        let ws_id = WorkspaceId::new().0;
+        let tab_id = TabId::new().0;
+        let p1 = PaneId::new().0;
+        let p2 = PaneId::new().0;
 
-        save_snapshot(&path, &snap).expect("save dirty snapshot");
-        let loaded = load_snapshot(&path).expect("load healed snapshot");
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "active_workspace": 0,
+            "workspaces": [{
+                "id": ws_id,
+                "name": "demo",
+                "root_dir": "\"D:\\zh_project\\aeterm\"",
+                "active_tab": 0,
+                "tabs": [{
+                    "id": tab_id,
+                    "title": "pwsh",
+                    "root": {
+                        "Split": {
+                            "direction": "horizontal",
+                            "ratio": 0.5,
+                            "first": {
+                                "Leaf": {
+                                    "id": p1,
+                                    "shell_id": "pwsh",
+                                    "cwd": "\"D:\\zh_project\\aeterm\"",
+                                    "title": "left",
+                                    "scrollback_tail": ["line1", SNAPSHOT_RESTORED_MARKER, "line2"]
+                                }
+                            },
+                            "second": {
+                                "Leaf": {
+                                    "id": p2,
+                                    "shell_id": "cmd",
+                                    "cwd": "D:\\zh_project\\aeterm",
+                                    "title": "right",
+                                    "scrollback_tail": ["cmd-line"]
+                                }
+                            }
+                        }
+                    },
+                    "active_pane": p2
+                }]
+            }]
+        });
+
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap())
+            .expect("write legacy v1");
+        let loaded = load_snapshot(&path).expect("load migrated snapshot");
+        assert_eq!(loaded.version, 2);
         let ws = &loaded.workspaces[0];
         assert_eq!(ws.root_dir, PathBuf::from(r"D:\zh_project\aeterm"));
-        match &ws.tabs[0].root {
-            SplitNodeSnapshot::Leaf(p) => {
-                assert_eq!(p.cwd, PathBuf::from(r"D:\zh_project\aeterm"));
-                assert_eq!(p.scrollback_tail, vec!["line1", "line2"]);
-            }
-            _ => panic!("expected leaf"),
-        }
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_tab, 1);
+        assert_eq!(ws.tabs[0].id.0, tab_id);
+        assert_eq!(ws.tabs[0].title, "pwsh");
+        assert_eq!(ws.tabs[0].pane.cwd, PathBuf::from(r"D:\zh_project\aeterm"));
+        assert_eq!(ws.tabs[0].pane.scrollback_tail, vec!["line1", "line2"]);
+        assert_eq!(ws.tabs[1].title, "right");
+        assert_eq!(ws.tabs[1].pane.id.0, p2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,6 +37,54 @@ impl BackdropMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageConfig {
+    #[default]
+    Auto,
+    ZhCn,
+    EnUs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLocale {
+    ZhCn,
+    EnUs,
+}
+
+impl LanguageConfig {
+    pub fn resolve_with_system(self, system_is_zh: bool) -> UiLocale {
+        match self {
+            LanguageConfig::Auto => {
+                if system_is_zh {
+                    UiLocale::ZhCn
+                } else {
+                    UiLocale::EnUs
+                }
+            }
+            LanguageConfig::ZhCn => UiLocale::ZhCn,
+            LanguageConfig::EnUs => UiLocale::EnUs,
+        }
+    }
+
+    pub fn resolve(self) -> UiLocale {
+        self.resolve_with_system(system_prefers_zh_cn())
+    }
+}
+
+fn system_prefers_zh_cn() -> bool {
+    #[cfg(windows)]
+    {
+        // Primary language ID 0x04 corresponds to LANG_CHINESE.
+        let lang_id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+        (lang_id & 0x03FF) == 0x04
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -46,6 +94,7 @@ pub struct GeneralConfig {
     pub show_sidebar: bool,
     pub sidebar_width: f32,
     pub copy_on_select: bool,
+    pub language: LanguageConfig,
 }
 
 impl Default for GeneralConfig {
@@ -55,8 +104,9 @@ impl Default for GeneralConfig {
             scrollback_lines: 10_000,
             restore_snapshot: true,
             show_sidebar: true,
-            sidebar_width: 228.0,
+            sidebar_width: 236.0,
             copy_on_select: false,
+            language: LanguageConfig::Auto,
         }
     }
 }
@@ -104,7 +154,6 @@ pub struct AppearanceConfig {
     pub background_opacity: f32,
     pub padding_x: f32,
     pub padding_y: f32,
-    pub divider_px: f32,
     pub cursor_style: CursorStyleConfig,
     pub cursor_blink: bool,
     pub theme: ThemeConfig,
@@ -114,13 +163,12 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             backdrop: BackdropMode::MicaAlt,
-            background_opacity: 0.96,
-            padding_x: 16.0,
-            padding_y: 12.0,
-            divider_px: 1.0,
+            background_opacity: 0.98,
+            padding_x: 18.0,
+            padding_y: 14.0,
             cursor_style: CursorStyleConfig::Beam,
             cursor_blink: true,
-            theme: ThemeConfig::windows_charcoal(),
+            theme: ThemeConfig::obsidian(),
         }
     }
 }
@@ -138,11 +186,40 @@ pub struct ThemeConfig {
 
 impl Default for ThemeConfig {
     fn default() -> Self {
-        Self::windows_charcoal()
+        Self::obsidian()
     }
 }
 
 impl ThemeConfig {
+    /// Linear / Raycast / Cursor inspired cool obsidian theme with crisp semantic contrast.
+    pub fn obsidian() -> Self {
+        Self {
+            name: "Obsidian".into(),
+            background: "#121318".into(),
+            foreground: "#E6E8EF".into(),
+            cursor: "#7C8CFF".into(),
+            selection_bg: "#2C3B66".into(),
+            ansi: [
+                "#1E2028".into(), // black
+                "#F07178".into(), // red
+                "#7ED6A5".into(), // green
+                "#E8C574".into(), // yellow
+                "#7AA2F7".into(), // blue
+                "#BB9AF7".into(), // magenta
+                "#73DACA".into(), // cyan
+                "#C8CEDE".into(), // white
+                "#5A6078".into(), // bright black
+                "#FF8A93".into(), // bright red
+                "#9CE8BD".into(), // bright green
+                "#F7DA94".into(), // bright yellow
+                "#9BB8FF".into(), // bright blue
+                "#D2B7FF".into(), // bright magenta
+                "#95EFE0".into(), // bright cyan
+                "#F4F6FB".into(), // bright white
+            ],
+        }
+    }
+
     /// Refined dark charcoal theme matching Windows Terminal daily driver aesthetics.
     pub fn windows_charcoal() -> Self {
         Self {
@@ -261,6 +338,7 @@ impl ThemeConfig {
 
     pub fn builtin_themes() -> Vec<ThemeConfig> {
         vec![
+            Self::obsidian(),
             Self::windows_charcoal(),
             Self::campbell(),
             Self::one_half_dark(),
@@ -308,9 +386,8 @@ impl ThemeConfig {
 #[serde(default)]
 pub struct KeybindingsConfig {
     pub new_tab: String,
-    pub close_pane: String,
-    pub split_horizontal: String,
-    pub split_vertical: String,
+    #[serde(alias = "close_pane")]
+    pub close_tab: String,
     pub copy: String,
     pub paste: String,
     pub toggle_sidebar: String,
@@ -320,9 +397,7 @@ impl Default for KeybindingsConfig {
     fn default() -> Self {
         Self {
             new_tab: "Ctrl+Shift+T".into(),
-            close_pane: "Ctrl+Shift+W".into(),
-            split_horizontal: "Alt+Shift+D".into(),
-            split_vertical: "Alt+Shift+-".into(),
+            close_tab: "Ctrl+Shift+W".into(),
             copy: "Ctrl+Shift+C".into(),
             paste: "Ctrl+Shift+V".into(),
             toggle_sidebar: "Ctrl+B".into(),
@@ -489,16 +564,48 @@ mod tests {
         assert_eq!(ThemeConfig::windows_charcoal().selection_bg, "#264F78");
         assert_eq!(parse_hex_rgb("#7AA2F7"), Some([0x7A, 0xA2, 0xF7]));
 
-        let legacy: AppConfig = toml::from_str("[general]\nscrollback_lines = 5000\n")
-            .expect("deserialize legacy config");
+        let legacy: AppConfig = toml::from_str(
+            r#"
+[general]
+scrollback_lines = 5000
+
+[appearance]
+divider_px = 2.0
+
+[keybindings]
+close_pane = "Ctrl+W"
+split_horizontal = "Alt+Shift+D"
+split_vertical = "Alt+Shift+-"
+"#,
+        )
+        .expect("deserialize legacy config");
         assert_eq!(legacy.general.scrollback_lines, 5000);
         assert!(!legacy.general.copy_on_select);
+        assert_eq!(legacy.general.language, LanguageConfig::Auto);
+        assert_eq!(legacy.keybindings.close_tab, "Ctrl+W");
+
+        let zh: AppConfig =
+            toml::from_str("[general]\nlanguage = \"zh_cn\"\n").expect("parse zh_cn");
+        assert_eq!(zh.general.language, LanguageConfig::ZhCn);
+        let en: AppConfig =
+            toml::from_str("[general]\nlanguage = \"en_us\"\n").expect("parse en_us");
+        assert_eq!(en.general.language, LanguageConfig::EnUs);
+    }
+
+    #[test]
+    fn language_config_resolves_with_system_hint() {
+        assert_eq!(LanguageConfig::Auto.resolve_with_system(true), UiLocale::ZhCn);
+        assert_eq!(LanguageConfig::Auto.resolve_with_system(false), UiLocale::EnUs);
+        assert_eq!(LanguageConfig::ZhCn.resolve_with_system(false), UiLocale::ZhCn);
+        assert_eq!(LanguageConfig::EnUs.resolve_with_system(true), UiLocale::EnUs);
     }
 
     #[test]
     fn builtin_themes_and_luminance() {
         let themes = ThemeConfig::builtin_themes();
-        assert_eq!(themes.len(), 4);
+        assert_eq!(themes.len(), 5);
+        assert_eq!(ThemeConfig::default().name, "Obsidian");
+        assert!(!ThemeConfig::obsidian().is_light());
         assert!(!ThemeConfig::windows_charcoal().is_light());
         assert!(!ThemeConfig::campbell().is_light());
         assert!(!ThemeConfig::one_half_dark().is_light());

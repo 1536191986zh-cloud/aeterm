@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod i18n;
 mod icons;
 mod ime;
 mod ui;
@@ -27,6 +28,9 @@ fn parse_args() -> LaunchOptions {
             }
             "--demo-theme" => {
                 opts.demo_theme = args.next();
+            }
+            "--demo-lang" => {
+                opts.demo_lang = args.next();
             }
             _ => {}
         }

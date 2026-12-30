@@ -39,6 +39,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 wgpu = "30"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",

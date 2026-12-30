@@ -58,6 +58,21 @@ pub struct SearchMatch {
     pub end_col: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    Url(String),
+    Path(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoveredLink {
+    /// Grid line index (negative = scrollback, `0..rows` = bottom screen).
+    pub line: i32,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub target: LinkTarget,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderSnapshot {
     pub cols: usize,
@@ -467,6 +482,93 @@ impl TerminalSession {
         term.selection_to_string().filter(|s| !s.is_empty())
     }
 
+    /// Detects an HTTP(S) URL or existing local file/directory path under `(col, row)`.
+    pub fn link_at(&self, col: usize, row: usize) -> Option<HoveredLink> {
+        let cwd = self.cwd();
+        let term = self.term.lock();
+        let grid = term.grid();
+        let screen_lines = grid.screen_lines() as i32;
+        let history_lines = grid.history_size() as i32;
+        let cols = grid.columns();
+        let display_offset = grid.display_offset() as i32;
+        let grid_line = row as i32 - display_offset;
+
+        if grid_line < -history_lines || grid_line >= screen_lines || col >= cols {
+            return None;
+        }
+
+        let chars: Vec<char> = (0..cols)
+            .map(|c| {
+                let ch = grid[Line(grid_line)][Column(c)].c;
+                if ch == '\0' { ' ' } else { ch }
+            })
+            .collect();
+
+        if chars[col].is_whitespace() {
+            return None;
+        }
+
+        let mut start = col;
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < cols && !chars[end].is_whitespace() {
+            end += 1;
+        }
+
+        // Trim wrapping quotes and brackets.
+        while start < end && matches!(chars[start], '"' | '\'' | '`' | '(' | '[' | '<' | '{') {
+            start += 1;
+        }
+        while end > start
+            && matches!(
+                chars[end - 1],
+                '"' | '\'' | '`' | ')' | ']' | '>' | '}' | '.' | ',' | ';' | ':'
+            )
+        {
+            end -= 1;
+        }
+
+        if start >= end || col < start || col >= end {
+            return None;
+        }
+
+        let token: String = chars[start..end].iter().collect();
+        if (token.starts_with("https://") || token.starts_with("http://")) && token.len() > 10 {
+            return Some(HoveredLink {
+                line: grid_line,
+                start_col: start,
+                end_col: end,
+                target: LinkTarget::Url(token),
+            });
+        }
+
+        let path_part = strip_line_col_suffix(&token);
+        let looks_like_path = path_part.contains('\\')
+            || path_part.contains('/')
+            || (path_part.len() >= 2 && path_part.as_bytes()[1] == b':');
+        if !looks_like_path || path_part.len() < 2 {
+            return None;
+        }
+
+        let raw_path = PathBuf::from(path_part);
+        let candidate = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            cwd.join(raw_path)
+        };
+        if candidate.exists() {
+            return Some(HoveredLink {
+                line: grid_line,
+                start_col: start,
+                end_col: end,
+                target: LinkTarget::Path(candidate),
+            });
+        }
+        None
+    }
+
     pub fn scrollback_lines(&self, max_lines: usize) -> Vec<String> {
         let term = self.term.lock();
         let grid = term.grid();
@@ -599,6 +701,25 @@ impl TerminalSession {
             cwd: shared.cwd.clone(),
         }
     }
+}
+
+fn strip_line_col_suffix(s: &str) -> &str {
+    let min_prefix = if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        2
+    } else {
+        0
+    };
+    let mut cur = s;
+    for _ in 0..2 {
+        if let Some(pos) = cur.rfind(':') {
+            if pos >= min_prefix && cur[pos + 1..].bytes().all(|b| b.is_ascii_digit()) && pos + 1 < cur.len() {
+                cur = &cur[..pos];
+                continue;
+            }
+        }
+        break;
+    }
+    cur
 }
 
 fn resolve_color(color: Color, colors: &Colors, theme: &ThemeConfig, is_fg: bool) -> [u8; 3] {
@@ -787,5 +908,36 @@ mod tests {
         session.update_selection(4, 0, Side::Right);
         assert!(session.has_selection());
         assert_eq!(session.selected_text().as_deref(), Some("line0"));
+    }
+
+    #[test]
+    fn link_at_detects_urls_and_trims_punctuation() {
+        let session = make_test_session(80, 6);
+        session.advance(b"open (https://example.com/docs/aeterm), ok\r\n");
+        let link = session.link_at(10, 0).expect("url link");
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/docs/aeterm".into())
+        );
+        assert_eq!(link.start_col, 6);
+        assert_eq!(link.end_col, 37);
+        assert!(session.link_at(0, 0).is_none());
+    }
+
+    #[test]
+    fn link_at_detects_existing_local_path_and_line_suffix() {
+        let dir = std::env::temp_dir().join(format!("aeterm-link-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("demo.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("write");
+
+        let session = make_test_session(120, 6);
+        session.set_cwd(dir.clone());
+        let line = format!("error at {}:12:4\r\n", file.display());
+        session.advance(line.as_bytes());
+        let link = session.link_at(12, 0).expect("local path link");
+        assert_eq!(link.target, LinkTarget::Path(file.clone()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

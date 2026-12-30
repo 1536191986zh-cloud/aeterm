@@ -1,26 +1,219 @@
-use egui::{Color32, Painter, Pos2, Rect, Stroke};
+use aeterm_core::ShellKind;
+use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
 
-// Crisp pixel-snapped vector icon primitives for Windows 11 Fluent chrome.
+// Crisp pixel-snapped vector icon primitives for Linear / Raycast / Cursor chrome.
 // Eliminates all Unicode symbol tofu boxes across fonts and DPI scales.
+
+pub fn draw_app_logo(painter: &Painter, center: Pos2, accent: Color32) {
+    let badge = Rect::from_center_size(center, Vec2::splat(18.0));
+    painter.rect_filled(badge, CornerRadius::same(5), accent);
+    painter.rect_stroke(
+        badge,
+        CornerRadius::same(5),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+        egui::StrokeKind::Inside,
+    );
+    let fg = Stroke::new(1.5, Color32::WHITE);
+    // `>_`
+    painter.line_segment(
+        [
+            Pos2::new(center.x - 4.2, center.y - 3.0),
+            Pos2::new(center.x - 1.2, center.y),
+        ],
+        fg,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - 1.2, center.y),
+            Pos2::new(center.x - 4.2, center.y + 3.0),
+        ],
+        fg,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + 0.4, center.y + 3.0),
+            Pos2::new(center.x + 4.4, center.y + 3.0),
+        ],
+        fg,
+    );
+}
+
+pub fn draw_shell_icon(painter: &Painter, center: Pos2, kind: ShellKind, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    match kind {
+        ShellKind::Pwsh | ShellKind::WindowsPowerShell => {
+            let r = Rect::from_center_size(center, Vec2::new(12.5, 10.0));
+            painter.rect_stroke(r, 2.0, s, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - 3.2, center.y - 2.0),
+                    Pos2::new(center.x - 0.8, center.y),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - 0.8, center.y),
+                    Pos2::new(center.x - 3.2, center.y + 2.0),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + 0.6, center.y + 2.0),
+                    Pos2::new(center.x + 3.4, center.y + 2.0),
+                ],
+                s,
+            );
+        }
+        ShellKind::Cmd => {
+            let r = Rect::from_center_size(center, Vec2::new(12.5, 10.0));
+            painter.rect_stroke(r, 1.5, s, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [Pos2::new(r.min.x, r.min.y + 2.8), Pos2::new(r.max.x, r.min.y + 2.8)],
+                Stroke::new(1.0, color.linear_multiply(0.7)),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - 3.0, center.y + 2.0),
+                    Pos2::new(center.x + 1.0, center.y + 2.0),
+                ],
+                s,
+            );
+        }
+        ShellKind::GitBash => {
+            // Simple git branch fork (3 nodes + curved/diagonal stem)
+            let p_top = Pos2::new(center.x - 2.6, center.y - 3.2);
+            let p_bot = Pos2::new(center.x - 2.6, center.y + 3.2);
+            let p_br = Pos2::new(center.x + 2.8, center.y - 1.6);
+            painter.line_segment([p_top, p_bot], s);
+            painter.line_segment([Pos2::new(center.x - 2.6, center.y + 1.2), p_br], s);
+            painter.circle_filled(p_top, 1.6, color);
+            painter.circle_filled(p_bot, 1.6, color);
+            painter.circle_filled(p_br, 1.6, color);
+        }
+        ShellKind::Wsl => {
+            // Double chevron terminal `>>`
+            for dx in [-2.6_f32, 1.8_f32] {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + dx - 1.8, center.y - 2.8),
+                        Pos2::new(center.x + dx + 1.0, center.y),
+                    ],
+                    s,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + dx + 1.0, center.y),
+                        Pos2::new(center.x + dx - 1.8, center.y + 2.8),
+                    ],
+                    s,
+                );
+            }
+        }
+        ShellKind::Custom => {
+            painter.circle_stroke(center, 4.8, s);
+            painter.circle_filled(center, 1.6, color);
+        }
+    }
+}
+
+pub fn draw_folder(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.15, color);
+    let l = center.x - 5.5;
+    let r = center.x + 5.5;
+    let t = center.y - 3.5;
+    let b = center.y + 4.0;
+    let pts = [
+        Pos2::new(l, b),
+        Pos2::new(l, t - 0.8),
+        Pos2::new(l + 4.0, t - 0.8),
+        Pos2::new(l + 5.4, t + 0.8),
+        Pos2::new(r, t + 0.8),
+        Pos2::new(r, b),
+    ];
+    for i in 0..pts.len() {
+        painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], s);
+    }
+}
+
+pub fn draw_appearance(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.15, color);
+    painter.circle_stroke(center, 5.2, s);
+    painter.circle_filled(Pos2::new(center.x - 1.8, center.y - 1.6), 1.0, color);
+    painter.circle_filled(Pos2::new(center.x + 1.8, center.y - 1.4), 1.0, color);
+    painter.circle_filled(Pos2::new(center.x - 1.6, center.y + 1.8), 1.0, color);
+}
+
+pub fn draw_typography(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    let apex = Pos2::new(center.x, center.y - 4.8);
+    let bl = Pos2::new(center.x - 4.2, center.y + 4.6);
+    let br = Pos2::new(center.x + 4.2, center.y + 4.6);
+    painter.line_segment([apex, bl], s);
+    painter.line_segment([apex, br], s);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - 2.3, center.y + 1.0),
+            Pos2::new(center.x + 2.3, center.y + 1.0),
+        ],
+        s,
+    );
+}
+
+pub fn draw_sliders(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.15, color);
+    let y1 = center.y - 2.6;
+    let y2 = center.y + 2.6;
+    painter.line_segment([Pos2::new(center.x - 5.2, y1), Pos2::new(center.x + 5.2, y1)], s);
+    painter.line_segment([Pos2::new(center.x - 5.2, y2), Pos2::new(center.x + 5.2, y2)], s);
+    painter.circle_filled(Pos2::new(center.x - 1.8, y1), 2.0, color);
+    painter.circle_filled(Pos2::new(center.x + 2.0, y2), 2.0, color);
+}
+
+pub fn draw_check(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.6, color);
+    let p1 = Pos2::new(center.x - 3.6, center.y + 0.2);
+    let p2 = Pos2::new(center.x - 1.0, center.y + 2.8);
+    let p3 = Pos2::new(center.x + 3.8, center.y - 2.6);
+    painter.line_segment([p1, p2], s);
+    painter.line_segment([p2, p3], s);
+}
+
+pub fn draw_arrow_down(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    painter.line_segment(
+        [Pos2::new(center.x, center.y - 4.0), Pos2::new(center.x, center.y + 3.5)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x - 3.2, center.y + 0.6), Pos2::new(center.x, center.y + 3.8)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x + 3.2, center.y + 0.6), Pos2::new(center.x, center.y + 3.8)],
+        s,
+    );
+}
 
 pub fn draw_minimize(painter: &Painter, center: Pos2, color: Color32) {
     let y = center.y.round() + 0.5;
     painter.line_segment(
-        [Pos2::new(center.x - 5.0, y), Pos2::new(center.x + 5.0, y)],
+        [Pos2::new(center.x - 4.5, y), Pos2::new(center.x + 4.5, y)],
         Stroke::new(1.0, color),
     );
 }
 
 pub fn draw_maximize(painter: &Painter, center: Pos2, color: Color32) {
-    let r = Rect::from_center_size(Pos2::new(center.x.round(), center.y.round()), egui::vec2(9.0, 9.0));
-    painter.rect_stroke(r, 1.0, Stroke::new(1.0, color), egui::StrokeKind::Middle);
+    let r = Rect::from_center_size(Pos2::new(center.x.round(), center.y.round()), egui::vec2(8.5, 8.5));
+    painter.rect_stroke(r, 1.5, Stroke::new(1.0, color), egui::StrokeKind::Middle);
 }
 
 pub fn draw_restore(painter: &Painter, center: Pos2, color: Color32) {
     let s = Stroke::new(1.0, color);
     let front = Rect::from_center_size(
         Pos2::new(center.x.round() - 1.0, center.y.round() + 1.0),
-        egui::vec2(7.5, 7.5),
+        egui::vec2(7.0, 7.0),
     );
     painter.rect_stroke(front, 1.0, s, egui::StrokeKind::Middle);
     let bx = front.max.x + 2.0;
@@ -38,7 +231,7 @@ pub fn draw_restore(painter: &Painter, center: Pos2, color: Color32) {
 }
 
 pub fn draw_close(painter: &Painter, center: Pos2, color: Color32, half: f32) {
-    let s = Stroke::new(1.15, color);
+    let s = Stroke::new(1.2, color);
     painter.line_segment(
         [
             Pos2::new(center.x - half, center.y - half),
@@ -64,26 +257,26 @@ pub fn draw_plus(painter: &Painter, center: Pos2, color: Color32, half: f32) {
 }
 
 pub fn draw_chevron_down(painter: &Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.25, color);
-    let l = Pos2::new(center.x - 3.6, center.y - 1.6);
-    let m = Pos2::new(center.x, center.y + 2.0);
-    let r = Pos2::new(center.x + 3.6, center.y - 1.6);
+    let s = Stroke::new(1.2, color);
+    let l = Pos2::new(center.x - 3.3, center.y - 1.4);
+    let m = Pos2::new(center.x, center.y + 1.8);
+    let r = Pos2::new(center.x + 3.3, center.y - 1.4);
     painter.line_segment([l, m], s);
     painter.line_segment([m, r], s);
 }
 
 pub fn draw_chevron_up(painter: &Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.25, color);
-    let l = Pos2::new(center.x - 3.6, center.y + 1.8);
-    let m = Pos2::new(center.x, center.y - 1.8);
-    let r = Pos2::new(center.x + 3.6, center.y + 1.8);
+    let s = Stroke::new(1.2, color);
+    let l = Pos2::new(center.x - 3.3, center.y + 1.6);
+    let m = Pos2::new(center.x, center.y - 1.6);
+    let r = Pos2::new(center.x + 3.3, center.y + 1.6);
     painter.line_segment([l, m], s);
     painter.line_segment([m, r], s);
 }
 
 pub fn draw_sidebar_toggle(painter: &Painter, center: Pos2, color: Color32, open: bool) {
-    let s = Stroke::new(1.2, color);
-    let r = Rect::from_center_size(center, egui::vec2(13.0, 11.0));
+    let s = Stroke::new(1.15, color);
+    let r = Rect::from_center_size(center, egui::vec2(13.0, 10.5));
     painter.rect_stroke(r, 2.0, s, egui::StrokeKind::Middle);
     let div_x = r.min.x + 4.5;
     painter.line_segment([Pos2::new(div_x, r.min.y), Pos2::new(div_x, r.max.y)], s);
@@ -98,45 +291,30 @@ pub fn draw_sidebar_toggle(painter: &Painter, center: Pos2, color: Color32, open
 
 pub fn draw_search(painter: &Painter, center: Pos2, color: Color32) {
     let s = Stroke::new(1.2, color);
-    let c = Pos2::new(center.x - 1.2, center.y - 1.2);
-    painter.circle_stroke(c, 4.0, s);
+    let c = Pos2::new(center.x - 1.1, center.y - 1.1);
+    painter.circle_stroke(c, 3.8, s);
     painter.line_segment(
-        [Pos2::new(c.x + 2.9, c.y + 2.9), Pos2::new(center.x + 5.2, center.y + 5.2)],
+        [Pos2::new(c.x + 2.7, c.y + 2.7), Pos2::new(center.x + 4.9, center.y + 4.9)],
         s,
     );
 }
 
-pub fn draw_split_h(painter: &Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.15, color);
-    let r = Rect::from_center_size(center, egui::vec2(13.0, 10.5));
-    painter.rect_stroke(r, 2.0, s, egui::StrokeKind::Middle);
-    let mx = center.x.round();
-    painter.line_segment([Pos2::new(mx, r.min.y), Pos2::new(mx, r.max.y)], s);
-}
-
-pub fn draw_split_v(painter: &Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.15, color);
-    let r = Rect::from_center_size(center, egui::vec2(13.0, 10.5));
-    painter.rect_stroke(r, 2.0, s, egui::StrokeKind::Middle);
-    let my = center.y.round();
-    painter.line_segment([Pos2::new(r.min.x, my), Pos2::new(r.max.x, my)], s);
-}
-
 pub fn draw_settings(painter: &Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.2, color);
-    painter.circle_stroke(center, 2.5, s);
+    let s = Stroke::new(1.15, color);
+    painter.circle_stroke(center, 2.3, s);
     for i in 0..8 {
         let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
         let dir = egui::vec2(angle.cos(), angle.sin());
-        painter.line_segment([center + dir * 4.0, center + dir * 6.0], s);
+        painter.line_segment([center + dir * 3.8, center + dir * 5.7], s);
     }
 }
 
+#[allow(dead_code)]
 pub fn draw_palette(painter: &Painter, center: Pos2, color: Color32) {
     let s = Stroke::new(1.2, color);
     painter.line_segment(
         [
-            Pos2::new(center.x - 4.5, center.y - 3.5),
+            Pos2::new(center.x - 4.2, center.y - 3.2),
             Pos2::new(center.x - 1.0, center.y),
         ],
         s,
@@ -144,14 +322,14 @@ pub fn draw_palette(painter: &Painter, center: Pos2, color: Color32) {
     painter.line_segment(
         [
             Pos2::new(center.x - 1.0, center.y),
-            Pos2::new(center.x - 4.5, center.y + 3.5),
+            Pos2::new(center.x - 4.2, center.y + 3.2),
         ],
         s,
     );
     painter.line_segment(
         [
-            Pos2::new(center.x + 0.5, center.y + 3.5),
-            Pos2::new(center.x + 5.0, center.y + 3.5),
+            Pos2::new(center.x + 0.4, center.y + 3.2),
+            Pos2::new(center.x + 4.6, center.y + 3.2),
         ],
         s,
     );
