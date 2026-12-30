@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a crash, rendering glitch, or unexpected behavior in aeterm
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: What happened, and what did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch aeterm
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Windows version, aeterm version/commit, shell (PowerShell 7 / CMD / Git Bash / WSL), GPU driver
+      placeholder: "Windows 11 24H2, aeterm v0.1.0, PowerShell 7.5"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots
+      description: Paste relevant terminal output or drag screenshots here.
