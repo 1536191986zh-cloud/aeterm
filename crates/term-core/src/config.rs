@@ -90,6 +90,7 @@ fn system_prefers_zh_cn() -> bool {
 pub struct GeneralConfig {
     pub default_shell: Option<String>,
     pub scrollback_lines: usize,
+    pub wheel_scroll_lines: usize,
     pub restore_snapshot: bool,
     pub show_sidebar: bool,
     pub sidebar_width: f32,
@@ -102,6 +103,7 @@ impl Default for GeneralConfig {
         Self {
             default_shell: None,
             scrollback_lines: 10_000,
+            wheel_scroll_lines: 3,
             restore_snapshot: true,
             show_sidebar: true,
             sidebar_width: 236.0,

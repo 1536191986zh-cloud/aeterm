@@ -9,8 +9,8 @@ use aeterm_agent_watch::{AgentState, PaneActivityAnalyzer};
 use aeterm_core::snapshot::SingleWorkspaceSnapshot;
 use aeterm_core::{
     agy_hook_status, agy_hooks_json_path, codex_hook_status, codex_hooks_json_path,
-    default_hook_events_dir, default_shell, discover_shells, encode_key, encode_mouse_sgr,
-    encode_paste, infer_workspace_name, install_agy_hook, install_codex_hook, load_snapshot,
+    default_hook_events_dir, default_shell, discover_shells, encode_alternate_scroll, encode_key,
+    encode_mouse_event, encode_paste, infer_workspace_name, install_agy_hook, install_codex_hook, load_snapshot,
     normalize_dir_key, poll_hook_events, sanitize_dir_path, save_snapshot, uninstall_agy_hook,
     uninstall_codex_hook, AgentMetadataStore, AppConfig, ConfigManager, CursorShapeSnapshot,
     CursorStyleConfig, HookInstallStatus, HoveredLink, KeyInput, LanguageConfig, LinkTarget,
@@ -49,6 +49,7 @@ const MULTI_CLICK_DIST: f32 = 6.0;
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
 const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const RUNNING_PULSE_INTERVAL: Duration = Duration::from_millis(120);
+const SCROLLBAR_ACTIVE_WINDOW: Duration = Duration::from_millis(900);
 
 #[derive(Debug, Default)]
 pub struct LaunchOptions {
@@ -101,8 +102,28 @@ struct GpuState {
 #[derive(Clone, Copy)]
 struct ActiveScrollbarDrag {
     pane_id: PaneId,
-    rect: Rect,
+    track_top: f32,
+    track_h: f32,
+    thumb_h: f32,
+    grab_offset_in_thumb: f32,
     history_size: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollbarGeometry {
+    track_top: f32,
+    track_h: f32,
+    thumb_y: f32,
+    thumb_h: f32,
+    hit_left: f32,
+    hit_right: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WheelRoute {
+    LocalScrollback(i32),
+    MouseWheel { up: bool, steps: usize },
+    AlternateScroll(i32),
 }
 
 struct LastClick {
@@ -133,6 +154,8 @@ pub struct AetermApp {
     last_term_viewport_phys: Rect,
     dragging_scrollbar: Option<ActiveScrollbarDrag>,
     hovered_scrollbar_pane: Option<PaneId>,
+    scroll_accum_y: f32,
+    last_scroll_activity_at: Option<Instant>,
     selecting_pane: Option<PaneId>,
     tui_mouse_pressed_pane: Option<(PaneId, u8)>,
     next_autoscroll_at: Option<Instant>,
@@ -237,6 +260,8 @@ impl AetermApp {
             last_term_viewport_phys: Rect::new(0.0, 0.0, 800.0, 600.0),
             dragging_scrollbar: None,
             hovered_scrollbar_pane: None,
+            scroll_accum_y: 0.0,
+            last_scroll_activity_at: None,
             selecting_pane: None,
             tui_mouse_pressed_pane: None,
             next_autoscroll_at: None,
@@ -901,6 +926,7 @@ impl AetermApp {
             });
         if ws_changed || tab_changed {
             self.cancel_terminal_ime();
+            self.scroll_accum_y = 0.0;
             self.active_workspace = ws_idx;
             self.clear_active_pane_attention();
             if ws_changed {
@@ -2328,6 +2354,11 @@ impl AetermApp {
                         || self
                             .dragging_scrollbar
                             .is_some_and(|d| d.pane_id == *pid),
+                    scrollbar_active: is_focused
+                        && self
+                            .last_scroll_activity_at
+                            .is_some_and(|t| t.elapsed() < SCROLLBAR_ACTIVE_WINDOW),
+                    scale_factor: scale,
                 }
             })
             .collect();
@@ -2731,6 +2762,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 self.cancel_terminal_ime();
                 self.selecting_pane = None;
                 self.dragging_scrollbar = None;
+                self.scroll_accum_y = 0.0;
                 self.next_autoscroll_at = None;
                 self.tui_mouse_pressed_pane = None;
                 self.ui_state.tab_switcher = None;
@@ -2880,25 +2912,44 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 self.cursor_pos_phys = (px, py);
 
                 if let Some(sb) = self.dragging_scrollbar {
-                    let frac = 1.0 - ((py - sb.rect.y) / sb.rect.height.max(1.0)).clamp(0.0, 1.0);
-                    let target_offset = (frac * sb.history_size as f32).round() as usize;
+                    let target_offset = scrollbar_offset_from_thumb_y(
+                        py - sb.grab_offset_in_thumb,
+                        sb.track_top,
+                        sb.track_h,
+                        sb.thumb_h,
+                        sb.history_size,
+                    );
                     if let Some(rt) = self.panes.get(&sb.pane_id) {
                         rt.terminal.scroll_to_offset(target_offset);
                     }
+                    self.last_scroll_activity_at = Some(Instant::now());
                     if let Some(g) = &self.gpu {
                         g.window.request_redraw();
                     }
                     return;
                 }
 
-                // Track scrollbar hover zone (rightmost 14px of active terminal viewport)
+                // Track DPI-scaled scrollbar hover zone shifted inward from the resize edge.
                 let prev_hover = self.hovered_scrollbar_pane;
                 let r = self.last_term_viewport_phys;
+                let scale = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.window.scale_factor() as f32)
+                    .unwrap_or(1.0);
                 self.hovered_scrollbar_pane = self.active_pane_id().filter(|pid| {
                     self.panes.get(pid).is_some_and(|rt| {
-                        rt.last_history_size > 0
-                            && r.contains(px, py)
-                            && px >= r.x + r.width - 14.0
+                        if rt.last_history_size == 0 || !r.contains(px, py) {
+                            return false;
+                        }
+                        let geom = compute_scrollbar_geometry(
+                            r,
+                            rt.last_rows,
+                            rt.last_history_size,
+                            rt.last_display_offset,
+                            scale,
+                        );
+                        px >= geom.hit_left && px <= geom.hit_right
                     })
                 });
                 if prev_hover != self.hovered_scrollbar_pane {
@@ -2933,8 +2984,11 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         if let Some(rt) = self.panes.get(&pid) {
                             let mode = rt.terminal.mode();
                             if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
-                                let bytes = encode_mouse_sgr(btn + 32, col, row, true);
-                                let _ = self.pty.write(rt.session_id, &bytes);
+                                if let Some(bytes) =
+                                    encode_mouse_event(btn + 32, col, row, true, mode)
+                                {
+                                    let _ = self.pty.write(rt.session_id, &bytes);
+                                }
                             }
                         }
                     }
@@ -2950,6 +3004,59 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 let (px, py) = self.cursor_pos_phys;
                 if button == MouseButton::Left && state == ElementState::Pressed {
+                    // Prioritize overlay scrollbar grab over borderless window resize edge.
+                    if !egui_consumed
+                        && self.ui_state.renaming_tab.is_none()
+                        && self.ui_state.renaming_ws.is_none()
+                        && self.ui_state.context_menu_pos.is_none()
+                    {
+                        if let Some(pid) = self.hovered_scrollbar_pane {
+                            let rect = self.last_term_viewport_phys;
+                            let scale = self
+                                .gpu
+                                .as_ref()
+                                .map(|g| g.window.scale_factor() as f32)
+                                .unwrap_or(1.0);
+                            if let Some(rt) = self.panes.get(&pid) {
+                                let geom = compute_scrollbar_geometry(
+                                    rect,
+                                    rt.last_rows,
+                                    rt.last_history_size,
+                                    rt.last_display_offset,
+                                    scale,
+                                );
+                                let grab_offset_in_thumb = if py >= geom.thumb_y
+                                    && py <= geom.thumb_y + geom.thumb_h
+                                {
+                                    py - geom.thumb_y
+                                } else {
+                                    let half = geom.thumb_h * 0.5;
+                                    let target_offset = scrollbar_offset_from_thumb_y(
+                                        py - half,
+                                        geom.track_top,
+                                        geom.track_h,
+                                        geom.thumb_h,
+                                        rt.last_history_size,
+                                    );
+                                    rt.terminal.scroll_to_offset(target_offset);
+                                    half
+                                };
+                                self.dragging_scrollbar = Some(ActiveScrollbarDrag {
+                                    pane_id: pid,
+                                    track_top: geom.track_top,
+                                    track_h: geom.track_h,
+                                    thumb_h: geom.thumb_h,
+                                    grab_offset_in_thumb,
+                                    history_size: rt.last_history_size,
+                                });
+                                self.last_scroll_activity_at = Some(Instant::now());
+                                if let Some(g) = &self.gpu {
+                                    g.window.request_redraw();
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if let Some(dir) = self.borderless_resize_direction(px, py) {
                         if let Some(gpu) = &self.gpu {
                             let _ = gpu.window.drag_resize_window(dir);
@@ -2964,8 +3071,15 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         if let Some((pid, btn)) = self.tui_mouse_pressed_pane.take() {
                             if let Some((col, row, _)) = self.pane_cell_at(pid, px, py) {
                                 if let Some(rt) = self.panes.get(&pid) {
-                                    let bytes = encode_mouse_sgr(btn, col, row, false);
-                                    let _ = self.pty.write(rt.session_id, &bytes);
+                                    if let Some(bytes) = encode_mouse_event(
+                                        btn,
+                                        col,
+                                        row,
+                                        false,
+                                        rt.terminal.mode(),
+                                    ) {
+                                        let _ = self.pty.write(rt.session_id, &bytes);
+                                    }
                                 }
                             }
                         }
@@ -3028,25 +3142,6 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         }
                     }
 
-                    // Check overlay scrollbar click/drag
-                    if let Some(pid) = self.hovered_scrollbar_pane {
-                        let rect = self.last_term_viewport_phys;
-                        if let Some(rt) = self.panes.get(&pid) {
-                            let frac = 1.0 - ((py - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
-                            let offset = (frac * rt.last_history_size as f32).round() as usize;
-                            rt.terminal.scroll_to_offset(offset);
-                            self.dragging_scrollbar = Some(ActiveScrollbarDrag {
-                                pane_id: pid,
-                                rect,
-                                history_size: rt.last_history_size,
-                            });
-                            if let Some(g) = &self.gpu {
-                                g.window.request_redraw();
-                            }
-                            return;
-                        }
-                    }
-
                     // Detect single/double/triple-click selection on the active terminal
                     if self.last_term_viewport_phys.contains(px, py) {
                         if let Some(pid) = self.active_pane_id() {
@@ -3084,8 +3179,11 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                                             | TermMode::MOUSE_DRAG,
                                     );
                                     if tui_mouse_mode && !self.modifiers.shift_key() {
-                                        let bytes = encode_mouse_sgr(0, col, row, true);
-                                        let _ = self.pty.write(rt.session_id, &bytes);
+                                        if let Some(bytes) =
+                                            encode_mouse_event(0, col, row, true, mode)
+                                        {
+                                            let _ = self.pty.write(rt.session_id, &bytes);
+                                        }
                                         self.tui_mouse_pressed_pane = Some((pid, 0));
                                     } else {
                                         rt.terminal.start_selection(col, row, sel_type, side);
@@ -3124,27 +3222,60 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     }
                     return;
                 }
-                if egui_consumed
-                    || !self
-                        .last_term_viewport_phys
-                        .contains(self.cursor_pos_phys.0, self.cursor_pos_phys.1)
-                {
+                let (px, py) = self.cursor_pos_phys;
+                if egui_consumed || !self.last_term_viewport_phys.contains(px, py) {
                     return;
                 }
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as i32 * 3,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as i32,
+                let wheel_lines = self.config.general.wheel_scroll_lines.clamp(1, 20);
+                let cell_h = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.term_renderer.metrics().height)
+                    .unwrap_or(18.0)
+                    .max(8.0);
+                let delta_lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * (wheel_lines as f32),
+                    MouseScrollDelta::PixelDelta(p) => (p.y as f32) / cell_h,
                 };
+                let lines = accumulate_scroll_lines(&mut self.scroll_accum_y, delta_lines);
                 if lines != 0 {
                     if let Some(pid) = self.active_pane_id() {
+                        let cell_pos = self
+                            .pane_cell_at(pid, px, py)
+                            .map(|(c, r, _)| (c, r))
+                            .unwrap_or((0, 0));
                         if let Some(rt) = self.panes.get(&pid) {
                             let mode = rt.terminal.mode();
-                            if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
-                                let btn = if lines > 0 { 64 } else { 65 };
-                                let bytes = encode_mouse_sgr(btn, 0, 0, true);
-                                let _ = self.pty.write(rt.session_id, &bytes);
-                            } else {
-                                rt.terminal.scroll_display(lines);
+                            match route_wheel_scroll(
+                                lines,
+                                wheel_lines,
+                                mode,
+                                self.modifiers.shift_key(),
+                            ) {
+                                WheelRoute::MouseWheel { up, steps } => {
+                                    let btn = if up { 64 } else { 65 };
+                                    if let Some(bytes) = encode_mouse_event(
+                                        btn,
+                                        cell_pos.0,
+                                        cell_pos.1,
+                                        true,
+                                        mode,
+                                    ) {
+                                        for _ in 0..steps {
+                                            let _ = self.pty.write(rt.session_id, &bytes);
+                                        }
+                                    }
+                                }
+                                WheelRoute::AlternateScroll(n) => {
+                                    let bytes = encode_alternate_scroll(n, mode);
+                                    if !bytes.is_empty() {
+                                        let _ = self.pty.write(rt.session_id, &bytes);
+                                    }
+                                }
+                                WheelRoute::LocalScrollback(n) => {
+                                    rt.terminal.scroll_display(n);
+                                    self.last_scroll_activity_at = Some(Instant::now());
+                                }
                             }
                         }
                     }
@@ -3177,6 +3308,35 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     alt: self.modifiers.alt_key(),
                     shift: self.modifiers.shift_key(),
                 };
+                if mods.shift && !mods.ctrl && !mods.alt {
+                    let page_lines = rt.last_rows.saturating_sub(1).max(1) as i32;
+                    let handled = match &key_ev.logical_key {
+                        Key::Named(NamedKey::PageUp) => {
+                            rt.terminal.scroll_display(page_lines);
+                            true
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            rt.terminal.scroll_display(-page_lines);
+                            true
+                        }
+                        Key::Named(NamedKey::Home) => {
+                            rt.terminal.scroll_to_top();
+                            true
+                        }
+                        Key::Named(NamedKey::End) => {
+                            rt.terminal.scroll_to_bottom();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        self.last_scroll_activity_at = Some(Instant::now());
+                        if let Some(g) = &self.gpu {
+                            g.window.request_redraw();
+                        }
+                        return;
+                    }
+                }
                 if let Some(input) = map_winit_key(&key_ev.logical_key, mods) {
                     if let Some(bytes) = encode_key(input.clone(), mods, rt.terminal.mode()) {
                         rt.terminal.clear_selection();
@@ -3204,6 +3364,84 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             _ => {}
         }
     }
+}
+
+fn accumulate_scroll_lines(accum: &mut f32, delta_lines: f32) -> i32 {
+    if delta_lines == 0.0 {
+        return 0;
+    }
+    if *accum != 0.0 && accum.signum() != delta_lines.signum() {
+        *accum = 0.0;
+    }
+    *accum += delta_lines;
+    let whole = accum.trunc() as i32;
+    *accum -= whole as f32;
+    whole
+}
+
+fn route_wheel_scroll(
+    lines: i32,
+    wheel_scroll_lines: usize,
+    mode: TermMode,
+    shift_bypass: bool,
+) -> WheelRoute {
+    let mouse_reporting = mode.intersects(
+        TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION,
+    );
+    if mouse_reporting && !shift_bypass {
+        let steps = ((lines.unsigned_abs() as usize) / wheel_scroll_lines.max(1)).clamp(1, 12);
+        WheelRoute::MouseWheel {
+            up: lines > 0,
+            steps,
+        }
+    } else if mode.contains(TermMode::ALT_SCREEN)
+        && mode.contains(TermMode::ALTERNATE_SCROLL)
+        && !shift_bypass
+    {
+        WheelRoute::AlternateScroll(lines)
+    } else {
+        WheelRoute::LocalScrollback(lines)
+    }
+}
+
+fn compute_scrollbar_geometry(
+    rect: Rect,
+    rows: usize,
+    history_size: usize,
+    display_offset: usize,
+    scale: f32,
+) -> ScrollbarGeometry {
+    let scale = scale.max(1.0);
+    let margin_y = 6.0 * scale;
+    let track_top = rect.y + margin_y;
+    let track_h = (rect.height - 2.0 * margin_y).max(16.0 * scale);
+    let total = (history_size + rows).max(1) as f32;
+    let thumb_h = ((rows as f32 / total) * track_h).clamp(28.0 * scale, track_h);
+    let ratio = display_offset as f32 / history_size.max(1) as f32;
+    let thumb_y = track_top + (1.0 - ratio) * (track_h - thumb_h);
+    ScrollbarGeometry {
+        track_top,
+        track_h,
+        thumb_y,
+        thumb_h,
+        hit_left: rect.x + rect.width - 20.0 * scale,
+        hit_right: rect.x + rect.width - 2.0 * scale,
+    }
+}
+
+fn scrollbar_offset_from_thumb_y(
+    thumb_y: f32,
+    track_top: f32,
+    track_h: f32,
+    thumb_h: f32,
+    history_size: usize,
+) -> usize {
+    let travel = (track_h - thumb_h).max(0.0);
+    if travel <= f32::EPSILON || history_size == 0 {
+        return 0;
+    }
+    let ratio = 1.0 - ((thumb_y - track_top) / travel).clamp(0.0, 1.0);
+    (ratio * history_size as f32).round() as usize
 }
 
 fn write_clipboard_with_retry(
@@ -3733,5 +3971,66 @@ mod tests {
     #[test]
     fn embedded_app_icon_decodes_cleanly() {
         assert!(load_app_icon().is_some(), "embedded aeterm-icon.png should decode");
+    }
+
+    #[test]
+    fn accumulate_scroll_lines_preserves_fractional_touchpad_deltas_and_reverses_immediately() {
+        let mut accum = 0.0;
+        assert_eq!(accumulate_scroll_lines(&mut accum, 0.35), 0);
+        assert_eq!(accumulate_scroll_lines(&mut accum, 0.35), 0);
+        assert_eq!(accumulate_scroll_lines(&mut accum, 0.45), 1);
+        assert!((accum - 0.15).abs() < 1e-4);
+
+        // Direction reversal clears stale positive remainder immediately.
+        assert_eq!(accumulate_scroll_lines(&mut accum, -0.5), 0);
+        assert!((accum + 0.5).abs() < 1e-4);
+        assert_eq!(accumulate_scroll_lines(&mut accum, -0.6), -1);
+        assert!((accum + 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn route_wheel_scroll_handles_mouse_modes_alt_screen_and_shift_bypass() {
+        assert_eq!(
+            route_wheel_scroll(3, 3, TermMode::empty(), false),
+            WheelRoute::LocalScrollback(3)
+        );
+        assert_eq!(
+            route_wheel_scroll(6, 3, TermMode::MOUSE_DRAG, false),
+            WheelRoute::MouseWheel { up: true, steps: 2 }
+        );
+        assert_eq!(
+            route_wheel_scroll(-1, 3, TermMode::MOUSE_MOTION, false),
+            WheelRoute::MouseWheel { up: false, steps: 1 }
+        );
+        assert_eq!(
+            route_wheel_scroll(3, 3, TermMode::MOUSE_REPORT_CLICK, true),
+            WheelRoute::LocalScrollback(3)
+        );
+        let alt_scroll = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(
+            route_wheel_scroll(2, 3, alt_scroll, false),
+            WheelRoute::AlternateScroll(2)
+        );
+        assert_eq!(
+            route_wheel_scroll(2, 3, alt_scroll, true),
+            WheelRoute::LocalScrollback(2)
+        );
+    }
+
+    #[test]
+    fn scrollbar_geometry_supports_relative_thumb_drag_and_stays_inside_resize_edge() {
+        let rect = Rect::new(200.0, 40.0, 800.0, 600.0);
+        let scale = 1.5;
+        let geom = compute_scrollbar_geometry(rect, 30, 300, 0, scale);
+        assert!(geom.hit_right <= rect.x + rect.width - 2.0 * scale + 0.01);
+        assert!(geom.hit_left < geom.hit_right);
+        assert_eq!(
+            scrollbar_offset_from_thumb_y(geom.thumb_y, geom.track_top, geom.track_h, geom.thumb_h, 300),
+            0
+        );
+        assert_eq!(
+            scrollbar_offset_from_thumb_y(geom.track_top, geom.track_top, geom.track_h, geom.thumb_h, 300),
+            300
+        );
     }
 }

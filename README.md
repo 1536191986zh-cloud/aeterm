@@ -85,6 +85,8 @@ If you already have Visual Studio C++ Build Tools installed, simply omit `--targ
 | `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+Insert` | Smart copy (copies if text is selected, otherwise sends `SIGINT`) |
 | `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` | Paste |
 | `Shift+Drag` | Bypass TUI mouse reporting to select locally |
+| `Shift+Wheel` | Bypass TUI / Alternate Screen to scroll local scrollback |
+| `Shift+PageUp / PageDown / Home / End` | Scroll local terminal history |
 | `Alt+Drag` | Rectangular block selection |
 | `Ctrl+Click` | Open URL or reveal/open local path |
 | `Shift+Enter` | Send CSI u newline (`\x1b[13;2u`) for CLI agents |

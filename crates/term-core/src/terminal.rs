@@ -405,6 +405,10 @@ impl TerminalSession {
         self.term.lock().scroll_display(Scroll::Bottom);
     }
 
+    pub fn scroll_to_top(&self) {
+        self.term.lock().scroll_display(Scroll::Top);
+    }
+
     pub fn scroll_to_offset(&self, target_offset: usize) {
         let mut term = self.term.lock();
         let max_offset = term.grid().history_size();
@@ -963,6 +967,24 @@ mod tests {
         session.update_selection(4, 0, Side::Right);
         assert!(session.has_selection());
         assert_eq!(session.selected_text().as_deref(), Some("line0"));
+    }
+
+    #[test]
+    fn scroll_to_top_and_bottom_round_trip() {
+        let session = make_test_session(40, 3);
+        let theme = ThemeConfig::obsidian();
+        session.advance(b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\n");
+        assert!(session.snapshot(&theme).history_size > 0);
+        session.scroll_to_top();
+        let at_top = session.snapshot(&theme);
+        assert_eq!(at_top.display_offset, at_top.history_size);
+        session.scroll_display(-1);
+        assert_eq!(
+            session.snapshot(&theme).display_offset,
+            at_top.history_size.saturating_sub(1)
+        );
+        session.scroll_to_bottom();
+        assert_eq!(session.snapshot(&theme).display_offset, 0);
     }
 
     #[test]

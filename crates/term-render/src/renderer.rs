@@ -37,6 +37,8 @@ pub struct PaneRenderInput<'a> {
     pub active_search_match: Option<usize>,
     pub hovered_link: Option<(i32, usize, usize)>,
     pub scrollbar_hover: bool,
+    pub scrollbar_active: bool,
+    pub scale_factor: f32,
 }
 
 struct PaneBatch {
@@ -559,23 +561,27 @@ impl TerminalRenderer {
                 }
             }
 
-            // Sleek overlay scrollbar when scrollback history exists.
+            // Sleek DPI-scaled overlay scrollbar shifted inward from the borderless resize edge.
             if pane.snapshot.history_size > 0 {
+                let scale = pane.scale_factor.max(1.0);
+                let margin_y = 6.0 * scale;
+                let margin_right = 7.0 * scale;
                 let total = (pane.snapshot.history_size + pane.snapshot.rows) as f32;
-                let track_h = (pane.rect.height - 12.0).max(16.0);
+                let track_h = (pane.rect.height - 2.0 * margin_y).max(16.0 * scale);
                 let thumb_h = ((pane.snapshot.rows as f32 / total) * track_h)
-                    .clamp(28.0, track_h);
+                    .clamp(28.0 * scale, track_h);
                 let ratio = pane.snapshot.display_offset as f32
                     / pane.snapshot.history_size.max(1) as f32;
-                let thumb_y = pane.rect.y + 6.0 + (1.0 - ratio) * (track_h - thumb_h);
+                let thumb_y = pane.rect.y + margin_y + (1.0 - ratio) * (track_h - thumb_h);
+                let active_or_scrolled = pane.scrollbar_active || pane.snapshot.display_offset > 0;
                 let bar_w = if pane.scrollbar_hover {
-                    7.0
-                } else if pane.snapshot.display_offset > 0 {
-                    5.0
+                    8.0 * scale
+                } else if active_or_scrolled {
+                    6.0 * scale
                 } else {
-                    4.0
+                    5.0 * scale
                 };
-                let bar_x = pane.rect.x + pane.rect.width - bar_w - 4.0;
+                let bar_x = pane.rect.x + pane.rect.width - bar_w - margin_right;
                 if pane.scrollbar_hover {
                     let track_col = if theme.is_light() {
                         [0.0, 0.0, 0.0, 0.06]
@@ -583,19 +589,19 @@ impl TerminalRenderer {
                         [1.0, 1.0, 1.0, 0.08]
                     };
                     self.scratch.push(solid(
-                        bar_x - 2.0,
-                        pane.rect.y + 4.0,
-                        bar_w + 4.0,
-                        (pane.rect.height - 8.0).max(16.0),
+                        bar_x - 2.0 * scale,
+                        pane.rect.y + 4.0 * scale,
+                        bar_w + 4.0 * scale,
+                        (pane.rect.height - 8.0 * scale).max(16.0 * scale),
                         track_col,
                     ));
                 }
                 let bar_alpha = if pane.scrollbar_hover {
-                    0.62
-                } else if pane.snapshot.display_offset > 0 {
-                    0.42
+                    0.68
+                } else if active_or_scrolled {
+                    0.48
                 } else {
-                    0.18
+                    0.28
                 };
                 let bar_col = if theme.is_light() {
                     [0.0, 0.0, 0.0, bar_alpha]

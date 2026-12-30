@@ -122,6 +122,58 @@ pub fn encode_mouse_sgr(button: u8, col: usize, row: usize, pressed: bool) -> Ve
     format!("\x1b[<{button};{};{}{suffix}", col + 1, row + 1).into_bytes()
 }
 
+/// Encodes a mouse event according to active `TermMode` (SGR 1006, UTF-8 1005, or legacy X10).
+/// Col/row are 0-based cell coordinates.
+pub fn encode_mouse_event(
+    button: u8,
+    col: usize,
+    row: usize,
+    pressed: bool,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(encode_mouse_sgr(button, col, row, pressed));
+    }
+    let cb = 32u8.saturating_add(if pressed { button } else { 3 });
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(b"\x1b[M");
+        out.push(cb);
+        let cx = char::from_u32(((col + 1 + 32).min(2047)) as u32)?;
+        let cy = char::from_u32(((row + 1 + 32).min(2047)) as u32)?;
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(cx.encode_utf8(&mut buf).as_bytes());
+        out.extend_from_slice(cy.encode_utf8(&mut buf).as_bytes());
+        return Some(out);
+    }
+    // Standard X10 encoding clamps coordinates to fit in a single byte.
+    let cx = (col + 1 + 32).min(255) as u8;
+    let cy = (row + 1 + 32).min(255) as u8;
+    Some(vec![0x1b, b'[', b'M', cb, cx, cy])
+}
+
+/// Encodes Alternate Scroll wheel steps as repeated ArrowUp / ArrowDown sequences,
+/// respecting `TermMode::APP_CURSOR`.
+pub fn encode_alternate_scroll(lines: i32, mode: TermMode) -> Vec<u8> {
+    if lines == 0 {
+        return Vec::new();
+    }
+    let key = if lines > 0 {
+        KeyInput::ArrowUp
+    } else {
+        KeyInput::ArrowDown
+    };
+    let Some(seq) = encode_key(key, Modifiers::default(), mode) else {
+        return Vec::new();
+    };
+    let repeat = lines.unsigned_abs().min(64) as usize;
+    let mut out = Vec::with_capacity(seq.len() * repeat);
+    for _ in 0..repeat {
+        out.extend_from_slice(&seq);
+    }
+    out
+}
+
 fn xterm_modifier(mods: Modifiers) -> Option<u8> {
     let mut code = 1u8;
     if mods.shift {
@@ -244,5 +296,38 @@ mod tests {
             ),
             Some(b"\x1b[13;2u".to_vec())
         );
+    }
+
+    #[test]
+    fn encodes_mouse_event_for_sgr_x10_and_utf8() {
+        assert_eq!(
+            encode_mouse_event(64, 4, 9, true, TermMode::SGR_MOUSE),
+            Some(b"\x1b[<64;5;10M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(65, 4, 9, true, TermMode::empty()),
+            Some(vec![0x1b, b'[', b'M', 32 + 65, 32 + 5, 32 + 10])
+        );
+        assert_eq!(
+            encode_mouse_event(0, 2, 3, false, TermMode::empty()),
+            Some(vec![0x1b, b'[', b'M', 32 + 3, 32 + 3, 32 + 4])
+        );
+        // UTF-8 coordinate > 95 encodes cleanly as multi-byte UTF-8.
+        let utf8 = encode_mouse_event(64, 150, 10, true, TermMode::UTF8_MOUSE).expect("utf8");
+        assert!(utf8.starts_with(&[0x1b, b'[', b'M', 32 + 64]));
+        assert!(utf8.len() > 6);
+    }
+
+    #[test]
+    fn encodes_alternate_scroll_respecting_app_cursor() {
+        assert_eq!(
+            encode_alternate_scroll(2, TermMode::empty()),
+            b"\x1b[A\x1b[A".to_vec()
+        );
+        assert_eq!(
+            encode_alternate_scroll(-2, TermMode::APP_CURSOR),
+            b"\x1bOB\x1bOB".to_vec()
+        );
+        assert!(encode_alternate_scroll(0, TermMode::empty()).is_empty());
     }
 }

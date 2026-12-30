@@ -25,7 +25,10 @@ pub use config::{
     AppConfig, AppearanceConfig, BackdropMode, ConfigManager, CursorStyleConfig, FontConfig,
     GeneralConfig, KeybindingsConfig, LanguageConfig, ThemeConfig, UiLocale,
 };
-pub use input::{encode_key, encode_mouse_sgr, encode_paste, KeyInput, Modifiers};
+pub use input::{
+    encode_alternate_scroll, encode_key, encode_mouse_event, encode_mouse_sgr, encode_paste,
+    KeyInput, Modifiers,
+};
 pub use layout::{PaneId, Rect, Tab, TabId, Workspace, WorkspaceId};
 pub use session::{
     LocalConPtyProvider, SessionConfig, SessionEvent, SessionEventCallback, SessionId,

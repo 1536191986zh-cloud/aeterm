@@ -27,3 +27,11 @@ _Avoid_: Custom Title, prompt fallback
 **Custom Title**:
 A user-defined Tab title set manually inside `aeterm`. It applies only while the Tab is in normal shell mode and is disabled during an active Agent Session.
 _Avoid_: Agent Session Title, auto title
+
+**Scrollback**:
+Output lines scrolled off the top of a Terminal Session's primary screen buffer, navigable locally via wheel, touchpad, scrollbar, or keyboard shortcuts.
+_Avoid_: Command history, log buffer
+
+**Alternate Screen**:
+A separate full-screen buffer used by interactive TUI applications that has no local Scrollback; scroll input routes to the application unless bypassed with `Shift`.
+_Avoid_: Scrollback, primary screen

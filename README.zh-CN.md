@@ -85,6 +85,8 @@ cargo build --release -p aeterm --target x86_64-pc-windows-gnullvm
 | `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+Insert` | 智能复制（有选区复制，否则发送 `SIGINT`） |
 | `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` | 粘贴 |
 | `Shift+拖拽` | 在 TUI 鼠标上报模式下强制本地选区 |
+| `Shift+滚轮` | 绕过 TUI / 备用屏幕，直接滚动终端本地历史 |
+| `Shift+PageUp / PageDown / Home / End` | 本地翻页或直达历史顶部 / 底部 |
 | `Alt+拖拽` | 矩形块选区 |
 | `Ctrl+左键` | 打开链接或在资源管理器中定位/打开本地路径 |
 | `Shift+Enter` | 发送 CSI u 换行（`\x1b[13;2u`，适配 CLI Agent） |
