@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-30
+
+### Added
+- Multi-workspace collapsible sidebar navigation with persisted fold state (`snapshot.json` v2 backward-compatible), direct cross-workspace tab jumping, per-workspace `+` new terminal button (right-click to choose shell), and intra-workspace drag-to-reorder.
+- Automatic terminal title detection (`PaneActivityAnalyzer` in `aeterm-agent-watch`) that recognizes CLI agents (`agy`, `claude`, `codex`, `opencode`), locks the first meaningful task prompt (stripping slash-command prefixes and skipping short confirmations), deduplicates identical titles within a workspace (`#2`, `#3`), and supports resetting back to auto-title from the context menu.
+- Live status dots (breathing running indicator, waiting-for-approval amber highlight, unread completion green indicator, error/exited state) synchronized across sidebar cards, topbar tabs, and the `Ctrl+Tab` switcher.
+- Optional one-click Antigravity (`agy`) Lifecycle Hook integration (`--agy-hook` headless CLI entrypoint + Settings → Behavior install/uninstall button) that safely manages only the `aeterm-status` entry in `~/.gemini/config/hooks.json` without overwriting other hooks, while keeping zero-config detection active by default.
+
+### Improved
+- Replaced sidebar tree lines and fixed 18-character truncation with non-overlapping two-line terminal cards and pixel-width adaptive text truncation for CJK and Latin text.
+- Simplified the sidebar header (removed duplicate New Workspace button) and replaced the two-row footer with a sleek single-row 3-icon toolbar (New Workspace, Command Palette `>_`, Settings).
+- Synced OSC terminal titles across all workspaces instead of only the active workspace, and extended the OSC scanner to forward `9` / `99` / `777;notify` / `133` agent signals.
+
 ## [1.0.1] - 2026-12-30
 
 ### Fixed
