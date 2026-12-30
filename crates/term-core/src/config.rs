@@ -45,6 +45,7 @@ pub struct GeneralConfig {
     pub restore_snapshot: bool,
     pub show_sidebar: bool,
     pub sidebar_width: f32,
+    pub copy_on_select: bool,
 }
 
 impl Default for GeneralConfig {
@@ -55,6 +56,7 @@ impl Default for GeneralConfig {
             restore_snapshot: true,
             show_sidebar: true,
             sidebar_width: 228.0,
+            copy_on_select: false,
         }
     }
 }
@@ -148,7 +150,7 @@ impl ThemeConfig {
             background: "#181818".into(),
             foreground: "#E5E5E5".into(),
             cursor: "#E5E5E5".into(),
-            selection_bg: "#373737".into(),
+            selection_bg: "#264F78".into(),
             ansi: [
                 "#242424".into(), // black
                 "#D77777".into(), // red
@@ -480,10 +482,17 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: AppConfig = toml::from_str(&text).expect("deserialize");
         assert_eq!(parsed.font.size, cfg.font.size);
+        assert!(!parsed.general.copy_on_select);
         assert_eq!(parsed.appearance.backdrop, BackdropMode::MicaAlt);
         assert_eq!(parsed.appearance.cursor_style, CursorStyleConfig::Beam);
         assert!(parsed.appearance.cursor_blink);
+        assert_eq!(ThemeConfig::windows_charcoal().selection_bg, "#264F78");
         assert_eq!(parse_hex_rgb("#7AA2F7"), Some([0x7A, 0xA2, 0xF7]));
+
+        let legacy: AppConfig = toml::from_str("[general]\nscrollback_lines = 5000\n")
+            .expect("deserialize legacy config");
+        assert_eq!(legacy.general.scrollback_lines, 5000);
+        assert!(!legacy.general.copy_on_select);
     }
 
     #[test]

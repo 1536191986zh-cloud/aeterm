@@ -5,7 +5,7 @@ use aeterm_core::{
 };
 use egui::{
     Align, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Id,
-    Key, Layout, Margin, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
+    Key, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,6 +73,7 @@ pub enum UiAction {
     UpdatePadding { x: f32, y: f32 },
     SetCursorStyle(CursorStyleConfig),
     ToggleCursorBlink,
+    ToggleCopyOnSelect,
     SaveConfig,
     ClearTerminal,
     CopySelection,
@@ -231,6 +232,8 @@ pub struct UiFrameInput<'a> {
     pub padding_y: f32,
     pub cursor_style: CursorStyleConfig,
     pub cursor_blink: bool,
+    pub has_selection: bool,
+    pub copy_on_select: bool,
 }
 
 pub struct UiFrameOutput {
@@ -1142,6 +1145,14 @@ pub fn draw_chrome(
                     }
 
                     ui.add_space(12.0);
+                    ui.label(RichText::new("SELECTION").size(10.5).strong().color(p.text_muted));
+                    ui.add_space(6.0);
+                    let mut copy_on_select = input.copy_on_select;
+                    if ui.checkbox(&mut copy_on_select, "Copy on select").changed() {
+                        actions.push(UiAction::ToggleCopyOnSelect);
+                    }
+
+                    ui.add_space(12.0);
                     ui.label(RichText::new("WINDOW").size(10.5).strong().color(p.text_muted));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -1175,13 +1186,8 @@ pub fn draw_chrome(
     }
 
     // ─── Central Transparent Terminal Viewport ───────────────────────────────
-    let central = egui::CentralPanel::default()
-        .frame(Frame::NONE)
-        .show(ui, |ui| {
-            let _ = ui.new_child(UiBuilder::new().max_rect(ui.max_rect()));
-            ui.max_rect()
-        })
-        .inner;
+    // Leave root_ui's remaining rect unconsumed so egui_wants_pointer_input() stays false over the terminal.
+    let central = ui.available_rect_before_wrap();
 
     // ─── Floating Find Bar (`Ctrl+Shift+F`) ─────────────────────────────────
     if state.show_find {
@@ -1432,7 +1438,13 @@ pub fn draw_chrome(
                     .show(ui, |ui| {
                         ui.set_min_width(176.0);
                         let mut close = false;
-                        if ui.button("Copy   Ctrl+Shift+C").clicked() {
+                        if ui
+                            .add_enabled(
+                                input.has_selection,
+                                egui::Button::new("Copy   Ctrl+Shift+C"),
+                            )
+                            .clicked()
+                        {
                             actions.push(UiAction::CopySelection);
                             close = true;
                         }
@@ -1807,4 +1819,135 @@ fn truncate_path(s: &str, max_chars: usize) -> String {
     }
     let tail: String = s.chars().skip(count - max_chars + 1).collect();
     format!("…{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aeterm_core::{PaneId, Tab};
+    use egui::{Event, PointerButton, Pos2, RawInput};
+
+    fn run_chrome_frame(
+        ctx: &Context,
+        state: &mut UiState,
+        workspaces: &[Workspace],
+        theme: &ThemeConfig,
+        pointer: Option<Pos2>,
+    ) -> UiFrameOutput {
+        let mut raw = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1280.0, 780.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(pos) = pointer {
+            raw.events.push(Event::PointerMoved(pos));
+            raw.events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut out = None;
+        let full = ctx.run_ui(raw, |ui| {
+            out = Some(draw_chrome(
+                ui,
+                state,
+                UiFrameInput {
+                    workspaces,
+                    active_workspace: 0,
+                    shells: &[],
+                    available_mono_fonts: &[],
+                    show_sidebar: true,
+                    sidebar_width: 228.0,
+                    backdrop: BackdropMode::MicaAlt,
+                    maximized: false,
+                    active_shell_name: "PowerShell",
+                    active_shell_kind: ShellKind::Pwsh,
+                    tab_shell_kinds: &[ShellKind::Pwsh],
+                    active_cwd: r"D:\zh_project\aeterm",
+                    active_dims: (120, 32),
+                    active_display_offset: 0,
+                    config_path: r"C:\Users\demo\config.toml",
+                    theme,
+                    font_family: "Cascadia Mono",
+                    font_size: 15.0,
+                    base_font_size: 15.0,
+                    line_height: 1.18,
+                    padding_x: 16.0,
+                    padding_y: 12.0,
+                    cursor_style: CursorStyleConfig::Beam,
+                    cursor_blink: true,
+                    has_selection: false,
+                    copy_on_select: false,
+                },
+            ));
+        });
+        full.drop_without_applying_deltas();
+        out.expect("ui output")
+    }
+
+    #[test]
+    fn pointer_over_terminal_viewport_passes_through_egui() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        let mut state = UiState::default();
+        let theme = ThemeConfig::windows_charcoal();
+        let workspaces = vec![Workspace::new(
+            "aeterm",
+            PathBuf::from(r"D:\zh_project\aeterm"),
+            Tab::new("pwsh", PaneId::new()),
+        )];
+
+        // Frame 1 establishes panel layout and root_ui_available_rect.
+        let layout = run_chrome_frame(&ctx, &mut state, &workspaces, &theme, None);
+        let vp = layout.terminal_viewport_logical;
+        assert!(vp.width > 500.0 && vp.height > 400.0);
+
+        let term_center = Pos2::new(vp.x + vp.width * 0.5, vp.y + vp.height * 0.5);
+        let out = run_chrome_frame(&ctx, &mut state, &workspaces, &theme, Some(term_center));
+        assert!(
+            !ctx.is_pointer_over_egui(),
+            "terminal center should not be covered by egui"
+        );
+        assert!(
+            !ctx.egui_wants_pointer_input(),
+            "egui must not swallow pointer events in terminal center"
+        );
+        assert!(!out.egui_wants_pointer);
+
+        // Topbar
+        run_chrome_frame(
+            &ctx,
+            &mut state,
+            &workspaces,
+            &theme,
+            Some(Pos2::new(300.0, 10.0)),
+        );
+        assert!(ctx.is_pointer_over_egui(), "topbar should hit egui");
+
+        // Sidebar
+        run_chrome_frame(
+            &ctx,
+            &mut state,
+            &workspaces,
+            &theme,
+            Some(Pos2::new(50.0, 200.0)),
+        );
+        assert!(ctx.is_pointer_over_egui(), "sidebar should hit egui");
+
+        // Open context menu
+        state.context_menu_pos = Some(term_center);
+        run_chrome_frame(&ctx, &mut state, &workspaces, &theme, None);
+        run_chrome_frame(
+            &ctx,
+            &mut state,
+            &workspaces,
+            &theme,
+            Some(Pos2::new(term_center.x + 20.0, term_center.y + 20.0)),
+        );
+        assert!(ctx.is_pointer_over_egui(), "open context menu should hit egui");
+    }
 }

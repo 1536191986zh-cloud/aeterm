@@ -436,19 +436,19 @@ impl TerminalSession {
         matches
     }
 
-    pub fn start_selection(&self, col: usize, row: usize, kind: SelectionType) {
+    pub fn start_selection(&self, col: usize, row: usize, kind: SelectionType, side: Side) {
         let mut term = self.term.lock();
         let offset = term.grid().display_offset() as i32;
         let point = Point::new(Line(row as i32 - offset), Column(col));
-        term.selection = Some(Selection::new(kind, point, Side::Left));
+        term.selection = Some(Selection::new(kind, point, side));
     }
 
-    pub fn update_selection(&self, col: usize, row: usize) {
+    pub fn update_selection(&self, col: usize, row: usize, side: Side) {
         let mut term = self.term.lock();
         let offset = term.grid().display_offset() as i32;
         let point = Point::new(Line(row as i32 - offset), Column(col));
         if let Some(sel) = term.selection.as_mut() {
-            sel.update(point, Side::Right);
+            sel.update(point, side);
         }
     }
 
@@ -457,7 +457,9 @@ impl TerminalSession {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.term.lock().selection.is_some()
+        let term = self.term.lock();
+        term.selection.as_ref().is_some_and(|sel| !sel.is_empty())
+            && term.selection_to_string().is_some_and(|s| !s.is_empty())
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -713,5 +715,77 @@ mod tests {
         assert_eq!(sensitive.len(), 1);
         assert_eq!(sensitive[0].start_col, 0);
         assert_eq!(sensitive[0].end_col, 5);
+    }
+
+    fn make_test_session(cols: usize, rows: usize) -> TerminalSession {
+        TerminalSession::new(
+            SessionId::new(),
+            cols,
+            rows,
+            100,
+            "test".into(),
+            PathBuf::from("."),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+            Arc::new(|_| {}),
+        )
+    }
+
+    #[test]
+    fn bare_click_is_not_active_selection() {
+        let session = make_test_session(40, 6);
+        session.advance(b"Hello World\r\n");
+        session.start_selection(2, 0, SelectionType::Simple, Side::Left);
+        assert!(!session.has_selection());
+        assert_eq!(session.selected_text(), None);
+    }
+
+    #[test]
+    fn drag_selection_left_to_right_and_right_to_left() {
+        let session = make_test_session(40, 6);
+        session.advance(b"Hello World\r\n");
+
+        session.start_selection(0, 0, SelectionType::Simple, Side::Left);
+        session.update_selection(4, 0, Side::Right);
+        assert!(session.has_selection());
+        assert_eq!(session.selected_text().as_deref(), Some("Hello"));
+
+        session.start_selection(10, 0, SelectionType::Simple, Side::Right);
+        session.update_selection(6, 0, Side::Left);
+        assert!(session.has_selection());
+        assert_eq!(session.selected_text().as_deref(), Some("World"));
+    }
+
+    #[test]
+    fn semantic_lines_and_block_selections() {
+        let session = make_test_session(40, 6);
+        session.advance(b"alpha beta gamma\r\n01234 67890\r\n");
+
+        session.start_selection(7, 0, SelectionType::Semantic, Side::Left);
+        assert!(session.has_selection());
+        assert_eq!(session.selected_text().as_deref(), Some("beta"));
+
+        session.start_selection(2, 0, SelectionType::Lines, Side::Left);
+        assert!(session.has_selection());
+        assert_eq!(
+            session.selected_text().as_deref(),
+            Some("alpha beta gamma\n")
+        );
+
+        session.start_selection(0, 0, SelectionType::Block, Side::Left);
+        session.update_selection(4, 1, Side::Right);
+        assert!(session.has_selection());
+        assert_eq!(session.selected_text().as_deref(), Some("alpha\n01234"));
+    }
+
+    #[test]
+    fn scrollback_selection_respects_display_offset() {
+        let session = make_test_session(40, 3);
+        session.advance(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\n");
+        session.scroll_display(3);
+        session.start_selection(0, 0, SelectionType::Simple, Side::Left);
+        session.update_selection(4, 0, Side::Right);
+        assert!(session.has_selection());
+        assert_eq!(session.selected_text().as_deref(), Some("line0"));
     }
 }

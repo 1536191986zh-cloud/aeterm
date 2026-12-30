@@ -15,6 +15,7 @@ use aeterm_core::{
     ThemeConfig, Workspace, WorkspaceSnapshot,
 };
 use aeterm_render::{PaneRenderInput, TerminalRenderer};
+use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
 use anyhow::Result;
@@ -37,6 +38,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, Windo
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(420);
 const MULTI_CLICK_DIST: f32 = 6.0;
+const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
 
 #[derive(Debug, Default)]
 pub struct LaunchOptions {
@@ -100,6 +102,7 @@ struct LastClick {
     at: Instant,
     pos: (f32, f32),
     count: u8,
+    pane_id: PaneId,
 }
 
 pub struct AetermApp {
@@ -127,6 +130,8 @@ pub struct AetermApp {
     dragging_scrollbar: Option<ActiveScrollbarDrag>,
     hovered_scrollbar_pane: Option<PaneId>,
     selecting_pane: Option<PaneId>,
+    tui_mouse_pressed_pane: Option<(PaneId, u8)>,
+    next_autoscroll_at: Option<Instant>,
     last_click: Option<LastClick>,
     cursor_pos_phys: (f32, f32),
     last_cursor_icon: CursorIcon,
@@ -203,6 +208,8 @@ impl AetermApp {
             dragging_scrollbar: None,
             hovered_scrollbar_pane: None,
             selecting_pane: None,
+            tui_mouse_pressed_pane: None,
+            next_autoscroll_at: None,
             last_click: None,
             cursor_pos_phys: (0.0, 0.0),
             last_cursor_icon: CursorIcon::Default,
@@ -347,8 +354,8 @@ impl AetermApp {
             let _ = wake_proxy.send_event(AppEvent::PtyWakeup);
         });
         let clip_fn = Arc::new(|text: String| {
-            if let Ok(mut cb) = Clipboard::new() {
-                let _ = cb.set_text(text);
+            if let Err(err) = write_clipboard_transient(&text) {
+                warn!(%err, "OSC 52 clipboard write failed");
             }
         });
 
@@ -698,7 +705,7 @@ impl AetermApp {
                     }
                 }
             }
-            PaletteCmd::CopySelection => self.copy_selection(),
+            PaletteCmd::CopySelection => self.copy_selection(true),
             PaletteCmd::PasteClipboard => self.paste_clipboard(),
             PaletteCmd::JumpToBottom => {
                 if let Some(pid) = self.active_pane_id() {
@@ -889,17 +896,23 @@ impl AetermApp {
                     self.config.appearance.cursor_blink = !self.config.appearance.cursor_blink;
                     self.reset_cursor_blink();
                 }
+                UiAction::ToggleCopyOnSelect => {
+                    self.config.general.copy_on_select = !self.config.general.copy_on_select;
+                }
                 UiAction::SaveConfig => self.save_config_now(),
                 UiAction::ClearTerminal => self.execute_palette_cmd(PaletteCmd::ClearTerminal),
-                UiAction::CopySelection => self.copy_selection(),
+                UiAction::CopySelection => self.copy_selection(true),
                 UiAction::PasteClipboard => self.paste_clipboard(),
                 UiAction::CopyCwd => {
                     if let Some(pid) = self.active_pane_id() {
                         if let Some(rt) = self.panes.get(&pid) {
                             let cwd = rt.terminal.cwd().to_string_lossy().to_string();
-                            if let Some(cb) = &mut self.clipboard {
-                                let _ = cb.set_text(cwd);
-                                self.ui_state.set_toast("Copied directory");
+                            match write_clipboard_with_retry(&mut self.clipboard, &cwd) {
+                                Ok(()) => self.ui_state.set_toast("Copied directory"),
+                                Err(err) => {
+                                    warn!(%err, "Failed to copy directory to clipboard");
+                                    self.ui_state.set_toast("Copy failed");
+                                }
                             }
                         }
                     }
@@ -932,7 +945,7 @@ impl AetermApp {
         }
     }
 
-    fn handle_shortcut(&mut self, key: &Key) -> bool {
+    fn handle_shortcut(&mut self, key: &Key, egui_wants_kb: bool) -> bool {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
@@ -945,8 +958,8 @@ impl AetermApp {
             return true;
         }
 
-        // Do not steal typing shortcuts while a modal dialog or inline rename is active.
-        if self.ui_state.any_modal_open() {
+        // Do not steal typing or copy/paste shortcuts while egui owns keyboard focus.
+        if egui_wants_kb {
             return false;
         }
 
@@ -988,7 +1001,7 @@ impl AetermApp {
                         return true;
                     }
                     "c" => {
-                        self.copy_selection();
+                        self.copy_selection(true);
                         return true;
                     }
                     "v" => {
@@ -1016,7 +1029,16 @@ impl AetermApp {
             }
         }
 
+        if shift && !ctrl && !alt && matches!(key, Key::Named(NamedKey::Insert)) {
+            self.paste_clipboard();
+            return true;
+        }
+
         if ctrl && !alt && !shift {
+            if matches!(key, Key::Named(NamedKey::Insert)) {
+                self.copy_selection(true);
+                return true;
+            }
             if let Key::Character(c) = key {
                 let s = c.to_ascii_lowercase();
                 // Smart Ctrl+C: copy if selection exists, otherwise let PTY receive SIGINT (0x03).
@@ -1025,23 +1047,18 @@ impl AetermApp {
                         .active_pane_id()
                         .and_then(|pid| self.panes.get(&pid))
                         .is_some_and(|rt| rt.terminal.has_selection());
-                    if has_sel && !self.ui_state.any_modal_open() {
-                        self.copy_selection();
-                        if let Some(pid) = self.active_pane_id() {
-                            if let Some(rt) = self.panes.get(&pid) {
-                                rt.terminal.clear_selection();
-                            }
-                        }
+                    if has_sel {
+                        self.copy_selection(true);
                         return true;
                     }
                     return false;
                 }
-                if s == "v" && !self.ui_state.any_modal_open() && !self.ui_state.show_find {
+                if s == "v" {
                     self.paste_clipboard();
                     return true;
                 }
                 if let Some(digit) = s.chars().next().and_then(|ch| ch.to_digit(10)) {
-                    if (1..=9).contains(&digit) && !self.ui_state.any_modal_open() {
+                    if (1..=9).contains(&digit) {
                         let idx = (digit - 1) as usize;
                         if let Some(ws) = self.workspaces.get_mut(self.active_workspace) {
                             if idx < ws.tabs.len() {
@@ -1133,22 +1150,33 @@ impl AetermApp {
         }
     }
 
-    fn copy_selection(&mut self) {
+    fn copy_selection(&mut self, clear_selection: bool) {
         let Some(pid) = self.active_pane_id() else {
             return;
         };
-        let Some(rt) = self.panes.get(&pid) else {
+        let Some(text) = self.panes.get(&pid).and_then(|rt| rt.terminal.selected_text()) else {
             return;
         };
-        if let Some(text) = rt.terminal.selected_text() {
-            if let Some(cb) = &mut self.clipboard {
-                let _ = cb.set_text(text);
+        match write_clipboard_with_retry(&mut self.clipboard, &text) {
+            Ok(()) => {
+                if clear_selection {
+                    if let Some(rt) = self.panes.get(&pid) {
+                        rt.terminal.clear_selection();
+                    }
+                }
                 self.ui_state.set_toast("Copied");
+            }
+            Err(err) => {
+                warn!(%err, "Failed to copy selection to clipboard");
+                self.ui_state.set_toast("Copy failed");
             }
         }
     }
 
     fn paste_clipboard(&mut self) {
+        if self.clipboard.is_none() {
+            self.clipboard = Clipboard::new().ok();
+        }
         let Some(cb) = &mut self.clipboard else {
             return;
         };
@@ -1169,7 +1197,7 @@ impl AetermApp {
         self.reset_cursor_blink();
     }
 
-    fn pane_cell_at(&self, pane_id: PaneId, px: f32, py: f32) -> Option<(usize, usize)> {
+    fn pane_cell_at(&self, pane_id: PaneId, px: f32, py: f32) -> Option<(usize, usize, Side)> {
         let rect = self
             .last_pane_rects
             .iter()
@@ -1180,13 +1208,27 @@ impl AetermApp {
         let metrics = gpu.term_renderer.metrics();
         let pad_x = self.config.appearance.padding_x * scale;
         let pad_y = self.config.appearance.padding_y * scale;
-        let col = ((px - rect.x - pad_x) / metrics.width).max(0.0) as usize;
-        let row = ((py - rect.y - pad_y) / metrics.height).max(0.0) as usize;
         let rt = self.panes.get(&pane_id)?;
-        Some((
-            col.min(rt.last_cols.saturating_sub(1)),
-            row.min(rt.last_rows.saturating_sub(1)),
-        ))
+        let max_col = rt.last_cols.saturating_sub(1);
+        let max_row = rt.last_rows.saturating_sub(1);
+        let rel_x = px - rect.x - pad_x;
+        let rel_y = py - rect.y - pad_y;
+        let (col, side) = if rel_x < 0.0 {
+            (0, Side::Left)
+        } else if rel_x >= rt.last_cols as f32 * metrics.width {
+            (max_col, Side::Right)
+        } else {
+            let fx = rel_x / metrics.width;
+            let col = (fx.floor() as usize).min(max_col);
+            let side = if fx.fract() < 0.5 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            (col, side)
+        };
+        let row = ((rel_y / metrics.height).floor().max(0.0) as usize).min(max_row);
+        Some((col, row, side))
     }
 
     fn borderless_resize_direction(&self, px: f32, py: f32) -> Option<ResizeDirection> {
@@ -1340,6 +1382,10 @@ impl AetermApp {
             true
         };
 
+        let active_has_selection = active_pane
+            .and_then(|pid| self.panes.get(&pid))
+            .is_some_and(|rt| rt.terminal.has_selection());
+
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -1379,6 +1425,8 @@ impl AetermApp {
                     padding_y: self.config.appearance.padding_y,
                     cursor_style: self.config.appearance.cursor_style,
                     cursor_blink: self.config.appearance.cursor_blink,
+                    has_selection: active_has_selection,
+                    copy_on_select: self.config.general.copy_on_select,
                 },
             ));
         });
@@ -1666,8 +1714,54 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             }
             return;
         }
+        let now = Instant::now();
+        let mut next_deadline: Option<Instant> = None;
+
+        if let (Some(pid), Some(due)) = (self.selecting_pane, self.next_autoscroll_at) {
+            if now >= due {
+                let bounds = self.gpu.as_ref().and_then(|gpu| {
+                    let rect = self.last_pane_rects.iter().find(|(id, _)| *id == pid)?.1;
+                    let scale = gpu.window.scale_factor() as f32;
+                    let cell_h = gpu.term_renderer.metrics().height;
+                    let pad_y = self.config.appearance.padding_y * scale;
+                    Some((rect, pad_y, cell_h))
+                });
+                let mut still_outside = false;
+                if let Some((rect, pad_y, cell_h)) = bounds {
+                    let (_, py) = self.cursor_pos_phys;
+                    let top = rect.y + pad_y;
+                    let bottom = rect.y + rect.height - pad_y;
+                    let cell_hit = self.pane_cell_at(pid, self.cursor_pos_phys.0, py);
+                    if let (Some((col, _, side)), Some(rt)) = (cell_hit, self.panes.get(&pid)) {
+                        if py < top {
+                            let lines = (((top - py) / cell_h).ceil() as i32).clamp(1, 4);
+                            rt.terminal.scroll_display(lines);
+                            rt.terminal.update_selection(col, 0, side);
+                            still_outside = true;
+                        } else if py > bottom {
+                            let lines = (((py - bottom) / cell_h).ceil() as i32).clamp(1, 4);
+                            rt.terminal.scroll_display(-lines);
+                            rt.terminal
+                                .update_selection(col, rt.last_rows.saturating_sub(1), side);
+                            still_outside = true;
+                        }
+                    }
+                }
+                if still_outside {
+                    self.next_autoscroll_at = Some(now + AUTOSCROLL_INTERVAL);
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
+                } else {
+                    self.next_autoscroll_at = None;
+                }
+            }
+            if let Some(d) = self.next_autoscroll_at {
+                next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
+            }
+        }
+
         if self.config.appearance.cursor_blink && self.window_focused {
-            let now = Instant::now();
             if now >= self.next_cursor_toggle {
                 self.cursor_blink_visible = !self.cursor_blink_visible;
                 self.next_cursor_toggle = now + CURSOR_BLINK_INTERVAL;
@@ -1675,7 +1769,13 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     g.window.request_redraw();
                 }
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_cursor_toggle));
+            next_deadline = Some(
+                next_deadline.map_or(self.next_cursor_toggle, |cur| cur.min(self.next_cursor_toggle)),
+            );
+        }
+
+        if let Some(deadline) = next_deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -1754,6 +1854,13 @@ impl ApplicationHandler<AppEvent> for AetermApp {
         }
         if let WindowEvent::Focused(focused) = event {
             self.window_focused = focused;
+            if !focused {
+                self.selecting_pane = None;
+                self.dragging_divider = None;
+                self.dragging_scrollbar = None;
+                self.next_autoscroll_at = None;
+                self.tui_mouse_pressed_pane = None;
+            }
             self.reset_cursor_blink();
             if let Some(g) = &self.gpu {
                 g.window.request_redraw();
@@ -1764,7 +1871,14 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             event: ref key_ev, ..
         } = event
         {
-            if key_ev.state == ElementState::Pressed && self.handle_shortcut(&key_ev.logical_key) {
+            let egui_wants_kb_now = self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.egui_ctx.egui_wants_keyboard_input())
+                || self.ui_state.any_modal_open();
+            if key_ev.state == ElementState::Pressed
+                && self.handle_shortcut(&key_ev.logical_key, egui_wants_kb_now)
+            {
                 if let Some(g) = &self.gpu {
                     g.window.request_redraw();
                 }
@@ -1887,12 +2001,34 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 }
 
                 if let Some(pid) = self.selecting_pane {
-                    if let Some((col, row)) = self.pane_cell_at(pid, px, py) {
+                    if let Some((col, row, side)) = self.pane_cell_at(pid, px, py) {
                         if let Some(rt) = self.panes.get(&pid) {
-                            rt.terminal.update_selection(col, row);
+                            rt.terminal.update_selection(col, row, side);
                         }
                         if let Some(g) = &self.gpu {
                             g.window.request_redraw();
+                        }
+                    }
+                    let outside_vertical = self.gpu.as_ref().and_then(|gpu| {
+                        let rect = self.last_pane_rects.iter().find(|(id, _)| *id == pid)?.1;
+                        let pad_y =
+                            self.config.appearance.padding_y * gpu.window.scale_factor() as f32;
+                        Some(py < rect.y + pad_y || py > rect.y + rect.height - pad_y)
+                    });
+                    if outside_vertical == Some(true) {
+                        self.next_autoscroll_at
+                            .get_or_insert_with(|| Instant::now() + AUTOSCROLL_INTERVAL);
+                    } else {
+                        self.next_autoscroll_at = None;
+                    }
+                } else if let Some((pid, btn)) = self.tui_mouse_pressed_pane {
+                    if let Some((col, row, _)) = self.pane_cell_at(pid, px, py) {
+                        if let Some(rt) = self.panes.get(&pid) {
+                            let mode = rt.terminal.mode();
+                            if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                                let bytes = encode_mouse_sgr(btn + 32, col, row, true);
+                                let _ = self.pty.write(rt.session_id, &bytes);
+                            }
                         }
                     }
                 }
@@ -1912,7 +2048,33 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 if state == ElementState::Released {
                     self.dragging_divider = None;
                     self.dragging_scrollbar = None;
-                    self.selecting_pane = None;
+                    self.next_autoscroll_at = None;
+                    if button == MouseButton::Left {
+                        if let Some((pid, btn)) = self.tui_mouse_pressed_pane.take() {
+                            if let Some((col, row, _)) = self.pane_cell_at(pid, px, py) {
+                                if let Some(rt) = self.panes.get(&pid) {
+                                    let bytes = encode_mouse_sgr(btn, col, row, false);
+                                    let _ = self.pty.write(rt.session_id, &bytes);
+                                }
+                            }
+                        }
+                        if let Some(pid) = self.selecting_pane.take() {
+                            let has_sel = self
+                                .panes
+                                .get(&pid)
+                                .is_some_and(|rt| rt.terminal.has_selection());
+                            if !has_sel {
+                                if let Some(rt) = self.panes.get(&pid) {
+                                    rt.terminal.clear_selection();
+                                }
+                            } else if self.config.general.copy_on_select {
+                                self.copy_selection(false);
+                            }
+                            if let Some(g) = &self.gpu {
+                                g.window.request_redraw();
+                            }
+                        }
+                    }
                     return;
                 }
                 if egui_consumed {
@@ -1920,6 +2082,10 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 }
                 if button == MouseButton::Left && self.ui_state.context_menu_pos.is_some() {
                     self.ui_state.context_menu_pos = None;
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
+                    return;
                 }
 
                 if button == MouseButton::Left {
@@ -1965,10 +2131,20 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         .find(|(_, r)| r.contains(px, py))
                         .copied()
                     {
+                        let prev_active = self.active_pane_id();
+                        if prev_active != Some(pid) {
+                            if let Some(old_pid) = prev_active {
+                                if let Some(rt) = self.panes.get(&old_pid) {
+                                    rt.terminal.clear_selection();
+                                }
+                            }
+                        }
+
                         let now = Instant::now();
                         let click_count = match &self.last_click {
                             Some(prev)
-                                if now.duration_since(prev.at) <= MULTI_CLICK_WINDOW
+                                if prev.pane_id == pid
+                                    && now.duration_since(prev.at) <= MULTI_CLICK_WINDOW
                                     && (prev.pos.0 - px).abs() <= MULTI_CLICK_DIST
                                     && (prev.pos.1 - py).abs() <= MULTI_CLICK_DIST =>
                             {
@@ -1980,10 +2156,12 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                             at: now,
                             pos: (px, py),
                             count: click_count,
+                            pane_id: pid,
                         });
                         let sel_type = match click_count {
                             2 => SelectionType::Semantic,
                             3 => SelectionType::Lines,
+                            _ if self.modifiers.alt_key() => SelectionType::Block,
                             _ => SelectionType::Simple,
                         };
 
@@ -1994,23 +2172,21 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         {
                             tab.active_pane = pid;
                         }
-                        if let Some((col, row)) = self.pane_cell_at(pid, px, py) {
+                        if let Some((col, row, side)) = self.pane_cell_at(pid, px, py) {
                             if let Some(rt) = self.panes.get(&pid) {
                                 let mode = rt.terminal.mode();
-                                if click_count == 1
-                                    && mode.intersects(
-                                        TermMode::MOUSE_REPORT_CLICK
-                                            | TermMode::MOUSE_MOTION
-                                            | TermMode::MOUSE_DRAG,
-                                    )
-                                {
+                                let tui_mouse_mode = mode.intersects(
+                                    TermMode::MOUSE_REPORT_CLICK
+                                        | TermMode::MOUSE_MOTION
+                                        | TermMode::MOUSE_DRAG,
+                                );
+                                if tui_mouse_mode && !self.modifiers.shift_key() {
                                     let bytes = encode_mouse_sgr(0, col, row, true);
                                     let _ = self.pty.write(rt.session_id, &bytes);
+                                    self.tui_mouse_pressed_pane = Some((pid, 0));
                                 } else {
-                                    rt.terminal.start_selection(col, row, sel_type);
-                                    if click_count == 1 {
-                                        self.selecting_pane = Some(pid);
-                                    }
+                                    rt.terminal.start_selection(col, row, sel_type, side);
+                                    self.selecting_pane = Some(pid);
                                 }
                             }
                         }
@@ -2022,6 +2198,22 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                     if let Some(gpu) = &self.gpu {
                         let scale = gpu.window.scale_factor() as f32;
                         if self.last_term_viewport_phys.contains(px, py) {
+                            if let Some((pid, _)) = self
+                                .last_pane_rects
+                                .iter()
+                                .find(|(_, r)| r.contains(px, py))
+                                .copied()
+                            {
+                                if let Some(tab) = self
+                                    .workspaces
+                                    .get_mut(self.active_workspace)
+                                    .and_then(|w| w.current_tab_mut())
+                                {
+                                    if tab.active_pane != pid {
+                                        tab.active_pane = pid;
+                                    }
+                                }
+                            }
                             self.ui_state.context_menu_pos =
                                 Some(egui::pos2(px / scale, py / scale));
                             gpu.window.request_redraw();
@@ -2103,6 +2295,41 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             _ => {}
         }
     }
+}
+
+fn write_clipboard_with_retry(
+    clipboard: &mut Option<Clipboard>,
+    text: &str,
+) -> std::result::Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 1..=5u64 {
+        if clipboard.is_none() {
+            match Clipboard::new() {
+                Ok(cb) => *clipboard = Some(cb),
+                Err(err) => {
+                    last_err = err.to_string();
+                    std::thread::sleep(Duration::from_millis(10 * attempt));
+                    continue;
+                }
+            }
+        }
+        if let Some(cb) = clipboard.as_mut() {
+            match cb.set_text(text) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last_err = err.to_string();
+                    *clipboard = None;
+                    std::thread::sleep(Duration::from_millis(10 * attempt));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn write_clipboard_transient(text: &str) -> std::result::Result<(), String> {
+    let mut cb = Clipboard::new().ok();
+    write_clipboard_with_retry(&mut cb, text)
 }
 
 trait RectExt {
