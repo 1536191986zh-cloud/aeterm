@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.6] - 2026-12-31
+
+### Improved
+- Moved ConPTY VTE parsing and bounded 4 KB tail activity scanning off the UI thread (64 KB read buffer with coalesced `PtyBatchReady` wakeups, static `OnceLock` `RegexSet`s, idle-shell fast skip, and zero-alloc ANSI stripping), keeping 100% of Hook and OSC signals exact.
+- Replaced full 16 MB glyph atlas GPU uploads with tight dirty-rect `write_texture` uploads, added an O(1) ASCII glyph cache, precomputed `ResolvedThemePalette` colors, generation-tracked reusable `RenderSnapshot` buffers, single-pass background/foreground cell bucketing, and single-pane quad caching.
+- Eliminated unconditional 350 ms idle polling and redraws by moving Hook directory watching (`notify`) and Agent Session metadata polling to a background worker (`AgentBgWorker`) with exact silence-timeout deadlines.
+- Accelerated cold startup and tab switching via asynchronous WSL shell discovery (`discover_local_shells` / `discover_wsl_shells`, staying synchronous when default or restored tabs require `wsl-*`), 500 ms debounced background snapshot persistence with guaranteed synchronous flush on exit, and `[profile.release]` Thin LTO (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`).
+
+### Added
+- Added reproducible release micro-benchmark example (`crates/app/examples/perf_bench.rs`) and architectural decision record `docs/adr/0002-async-pty-and-dirty-render-pipeline.md`.
+
 ## [1.0.5] - 2026-12-30
 
 ### Fixed
