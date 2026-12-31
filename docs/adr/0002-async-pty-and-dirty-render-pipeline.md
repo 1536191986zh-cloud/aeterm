@@ -1,0 +1,7 @@
+# Decouple PTY Parsing, Activity Scanning, and Dirty-Rect GPU Uploads
+
+Previously, `aeterm` forwarded every 8 KB ConPTY read into the UI event loop, parsed VTE bytes and ran full per-line regex scans on the main thread, rebuilt and hex-parsed cell colors every frame, uploaded the entire 16 MB glyph atlas whenever a single new glyph arrived, polled Hook/metadata files every 350 ms with unconditional redraws, probed `wsl.exe` synchronously at startup, and wrote snapshots synchronously on tab switches.
+
+We moved VTE parsing and bounded activity analysis into each ConPTY reader thread (64 KB read buffer with coalesced `PtyBatchReady` wakeups), replaced per-instance regex lists with static `RegexSet`s over a 4 KB UTF-8-safe tail window (preserving 100% of Hook and OSC signals while skipping idle shells), and introduced precomputed `ResolvedThemePalette` values, generation-tracked reusable `RenderSnapshot` buffers, an O(1) ASCII atlas cache, tight dirty-rect `write_texture` uploads, and single-pane quad caching.
+
+Hook and Agent Session metadata watching moved into a background `notify` worker that blocks silently when no Agent Session is active and notifies the UI thread only when a session ID or title changes. WSL discovery runs asynchronously off the startup path unless the configured default shell or restored snapshot requires a `wsl-*` profile, and snapshot writes are debounced (500 ms) onto a dedicated writer thread with a synchronous flush on exit.
