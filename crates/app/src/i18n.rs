@@ -9,9 +9,52 @@ pub struct Strings {
     pub commands: &'static str,
     pub settings: &'static str,
     pub menu_rename: &'static str,
+    pub menu_edit_workspace: &'static str,
     pub menu_new_terminal_here: &'static str,
+    pub menu_save_template: &'static str,
+    pub menu_close_all_tabs: &'static str,
     pub menu_open_in_explorer: &'static str,
     pub menu_remove_workspace: &'static str,
+    pub ws_dormant_badge: &'static str,
+    pub ws_pending_tooltip: &'static str,
+    pub ws_launch_template_tooltip: &'static str,
+    pub topbar_find_tooltip: &'static str,
+    pub topbar_palette_tooltip: &'static str,
+    pub topbar_show_sidebar_tooltip: &'static str,
+    pub topbar_new_tab_tooltip: &'static str,
+
+    // Dormant empty-state guide
+    pub dormant_subtitle: &'static str,
+    pub dormant_no_template_hint: &'static str,
+    pub dormant_new_terminal: &'static str,
+    pub dormant_edit_workspace: &'static str,
+    pub dormant_profile_shell: &'static str,
+    pub dormant_profile_env_suffix: &'static str,
+    pub dormant_profile_init: &'static str,
+
+    // Workspace settings modal
+    pub ws_edit_title: &'static str,
+    pub ws_section_general: &'static str,
+    pub ws_section_profile: &'static str,
+    pub ws_section_template: &'static str,
+    pub ws_default_shell_label: &'static str,
+    pub ws_global_default: &'static str,
+    pub ws_ws_default: &'static str,
+    pub ws_init_cmd_label: &'static str,
+    pub ws_init_cmd_hint: &'static str,
+    pub ws_env_label: &'static str,
+    pub ws_env_key_hint: &'static str,
+    pub ws_env_val_hint: &'static str,
+    pub ws_env_add: &'static str,
+    pub ws_template_add: &'static str,
+    pub ws_template_capture: &'static str,
+    pub ws_template_empty: &'static str,
+    pub ws_tpl_title_hint: &'static str,
+    pub ws_tpl_cmd_hint: &'static str,
+    pub ws_tpl_cwd_hint: &'static str,
+    pub ws_save: &'static str,
+    pub ws_create_and_save: &'static str,
+    pub ws_start_dormant_label: &'static str,
 
     // Agent / terminal states
     pub state_running: &'static str,
@@ -126,6 +169,7 @@ pub struct Strings {
     pub toast_codex_hook_installed: &'static str,
     pub toast_codex_hook_uninstalled: &'static str,
     pub toast_codex_hook_failed: &'static str,
+    pub toast_ws_dormant: &'static str,
 }
 
 static EN_US: Strings = Strings {
@@ -136,9 +180,50 @@ static EN_US: Strings = Strings {
     commands: "Commands (F2 / Ctrl+Shift+P)",
     settings: "Settings (Ctrl+,)",
     menu_rename: "Rename",
+    menu_edit_workspace: "Edit Workspace…",
     menu_new_terminal_here: "New Terminal Here",
+    menu_save_template: "Save Current Tabs as Template",
+    menu_close_all_tabs: "Close All Terminals (Dormant)",
     menu_open_in_explorer: "Open in Explorer",
     menu_remove_workspace: "Remove Workspace",
+    ws_dormant_badge: "Dormant",
+    ws_pending_tooltip: "Saved tabs will restore when selected",
+    ws_launch_template_tooltip: "Launch workspace template (appends tabs)",
+    topbar_find_tooltip: "Find (Ctrl+Shift+F)",
+    topbar_palette_tooltip: "Command Palette (F2 / Ctrl+Shift+P)",
+    topbar_show_sidebar_tooltip: "Show Sidebar (Ctrl+B)",
+    topbar_new_tab_tooltip: "New tab (Ctrl+Shift+T)",
+
+    dormant_subtitle: "This workspace is dormant with no running terminals.",
+    dormant_no_template_hint: "Edit workspace settings to configure a default shell, env vars, init command, or launch template.",
+    dormant_new_terminal: "New Terminal",
+    dormant_edit_workspace: "Edit Workspace",
+    dormant_profile_shell: "Shell",
+    dormant_profile_env_suffix: "env",
+    dormant_profile_init: "Init",
+
+    ws_edit_title: "Workspace Settings",
+    ws_section_general: "GENERAL",
+    ws_section_profile: "WORKSPACE PROFILE",
+    ws_section_template: "LAUNCH TEMPLATE",
+    ws_default_shell_label: "Default Shell",
+    ws_global_default: "Global Default",
+    ws_ws_default: "Workspace Default",
+    ws_init_cmd_label: "Startup Command (init_command)",
+    ws_init_cmd_hint: "Runs after shell starts, e.g. conda activate dev",
+    ws_env_label: "Environment Variables",
+    ws_env_key_hint: "KEY",
+    ws_env_val_hint: "VALUE",
+    ws_env_add: "+ Add Variable",
+    ws_template_add: "+ Add Tab",
+    ws_template_capture: "Capture Current Tabs",
+    ws_template_empty: "No launch template entries yet.",
+    ws_tpl_title_hint: "Title (optional)",
+    ws_tpl_cmd_hint: "Command (e.g. agy)",
+    ws_tpl_cwd_hint: "Subdir / CWD",
+    ws_save: "Save",
+    ws_create_and_save: "Create Dir & Save",
+    ws_start_dormant_label: "Start dormant (do not spawn terminal immediately)",
 
     state_running: "Running",
     state_waiting: "Needs approval",
@@ -243,6 +328,7 @@ static EN_US: Strings = Strings {
     toast_codex_hook_installed: "Codex hook installed",
     toast_codex_hook_uninstalled: "Codex hook removed",
     toast_codex_hook_failed: "Failed to update Codex hook",
+    toast_ws_dormant: "All terminals closed (workspace is dormant)",
 };
 
 static ZH_CN: Strings = Strings {
@@ -253,9 +339,50 @@ static ZH_CN: Strings = Strings {
     commands: "命令面板 (F2 / Ctrl+Shift+P)",
     settings: "设置 (Ctrl+,)",
     menu_rename: "重命名",
+    menu_edit_workspace: "编辑工作区…",
     menu_new_terminal_here: "在此新建终端",
+    menu_save_template: "将当前终端存为模板",
+    menu_close_all_tabs: "关闭全部终端（休眠）",
     menu_open_in_explorer: "在资源管理器中打开",
     menu_remove_workspace: "移除工作区",
+    ws_dormant_badge: "休眠",
+    ws_pending_tooltip: "已保存终端，点击工作区时按需恢复",
+    ws_launch_template_tooltip: "按模板启动工作区终端（安全追加）",
+    topbar_find_tooltip: "查找 (Ctrl+Shift+F)",
+    topbar_palette_tooltip: "命令面板 (F2 / Ctrl+Shift+P)",
+    topbar_show_sidebar_tooltip: "展开侧边栏 (Ctrl+B)",
+    topbar_new_tab_tooltip: "新建标签 (Ctrl+Shift+T)",
+
+    dormant_subtitle: "当前工作区处于休眠态，没有运行中的终端。",
+    dormant_no_template_hint: "可在「编辑工作区」中配置默认 Shell、环境变量、初始化命令与启动模板。",
+    dormant_new_terminal: "新建终端",
+    dormant_edit_workspace: "编辑工作区",
+    dormant_profile_shell: "Shell",
+    dormant_profile_env_suffix: "项环境变量",
+    dormant_profile_init: "初始化",
+
+    ws_edit_title: "工作区设置",
+    ws_section_general: "基本信息",
+    ws_section_profile: "工作区配置 (Profile)",
+    ws_section_template: "启动模板 (Launch Template)",
+    ws_default_shell_label: "默认 Shell",
+    ws_global_default: "全局默认",
+    ws_ws_default: "工作区默认",
+    ws_init_cmd_label: "初始化命令 (init_command)",
+    ws_init_cmd_hint: "进入 Shell 后自动执行，如 conda activate dev",
+    ws_env_label: "环境变量",
+    ws_env_key_hint: "变量名",
+    ws_env_val_hint: "值",
+    ws_env_add: "+ 添加环境变量",
+    ws_template_add: "+ 添加终端项",
+    ws_template_capture: "从当前终端导入",
+    ws_template_empty: "尚未配置启动模板项。",
+    ws_tpl_title_hint: "标题（可选）",
+    ws_tpl_cmd_hint: "命令（如 agy）",
+    ws_tpl_cwd_hint: "相对子目录 / CWD",
+    ws_save: "保存",
+    ws_create_and_save: "创建目录并保存",
+    ws_start_dormant_label: "创建为休眠态（不立即启动终端）",
 
     state_running: "运行中",
     state_waiting: "等待确认",
@@ -360,6 +487,7 @@ static ZH_CN: Strings = Strings {
     toast_codex_hook_installed: "已安装 Codex Hook",
     toast_codex_hook_uninstalled: "已卸载 Codex Hook",
     toast_codex_hook_failed: "更新 Codex Hook 失败",
+    toast_ws_dormant: "已关闭全部终端，工作区进入休眠",
 };
 
 pub fn strings(locale: UiLocale) -> &'static Strings {
@@ -394,5 +522,33 @@ pub fn workspace_created_toast(locale: UiLocale, name: &str) -> String {
     match locale {
         UiLocale::ZhCn => format!("已创建工作区：{name}"),
         UiLocale::EnUs => format!("Workspace created: {name}"),
+    }
+}
+
+pub fn workspace_updated_toast(locale: UiLocale, name: &str) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("已更新工作区：{name}"),
+        UiLocale::EnUs => format!("Workspace updated: {name}"),
+    }
+}
+
+pub fn template_launched_toast(locale: UiLocale, count: usize) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("已按模板启动 {count} 个终端"),
+        UiLocale::EnUs => format!("Launched {count} terminal(s) from template"),
+    }
+}
+
+pub fn template_saved_toast(locale: UiLocale, count: usize) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("已保存 {count} 个终端为启动模板"),
+        UiLocale::EnUs => format!("Saved {count} tab(s) as launch template"),
+    }
+}
+
+pub fn dormant_launch_template_label(locale: UiLocale, count: usize) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("按模板启动 ({count})"),
+        UiLocale::EnUs => format!("Launch Template ({count})"),
     }
 }

@@ -1,4 +1,4 @@
-use crate::layout::{PaneId, TabId, WorkspaceId};
+use crate::layout::{LaunchTabSpec, PaneId, TabId, WorkspaceId, WorkspaceProfile};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,10 @@ pub struct SingleWorkspaceSnapshot {
     pub active_tab: usize,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "WorkspaceProfile::is_empty")]
+    pub profile: WorkspaceProfile,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_template: Vec<LaunchTabSpec>,
     pub tabs: Vec<TabSnapshot>,
 }
 
@@ -132,6 +136,8 @@ fn migrate_v1(legacy: LegacyWorkspaceSnapshotV1) -> WorkspaceSnapshot {
                 root_dir: ws.root_dir,
                 active_tab: migrated_active_tab,
                 collapsed: false,
+                profile: WorkspaceProfile::default(),
+                launch_template: Vec::new(),
                 tabs,
             }
         })
@@ -236,6 +242,8 @@ mod tests {
                 root_dir: PathBuf::from(r"C:\Projects\aeterm"),
                 active_tab: 0,
                 collapsed: true,
+                profile: WorkspaceProfile::default(),
+                launch_template: Vec::new(),
                 tabs: vec![TabSnapshot {
                     id: TabId::new(),
                     title: "pwsh".into(),
@@ -298,6 +306,96 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec_pretty(&v2_json).unwrap()).expect("write v2");
         let loaded = load_snapshot(&path).expect("load v2 snapshot");
         assert!(!loaded.workspaces[0].collapsed);
+        assert!(loaded.workspaces[0].profile.is_empty());
+        assert!(loaded.workspaces[0].launch_template.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_round_trips_profile_template_and_dormant_workspace() {
+        let dir =
+            std::env::temp_dir().join(format!("aeterm-snap-dormant-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("snapshot.json");
+        let snap = WorkspaceSnapshot {
+            version: 2,
+            active_workspace: 0,
+            workspaces: vec![
+                SingleWorkspaceSnapshot {
+                    id: WorkspaceId::new(),
+                    name: "active-ws".into(),
+                    root_dir: PathBuf::from(r"C:\Projects\aeterm"),
+                    active_tab: 0,
+                    collapsed: false,
+                    profile: WorkspaceProfile {
+                        default_shell: Some("pwsh".into()),
+                        env: vec![("FOO".into(), "bar".into())],
+                        init_command: Some("echo ready".into()),
+                    },
+                    launch_template: vec![
+                        LaunchTabSpec {
+                            title: Some("Agent".into()),
+                            shell_id: Some("pwsh".into()),
+                            cwd: None,
+                            command: Some("agy".into()),
+                        },
+                        LaunchTabSpec {
+                            title: Some("Shell".into()),
+                            shell_id: None,
+                            cwd: Some(PathBuf::from("crates/app")),
+                            command: None,
+                        },
+                    ],
+                    tabs: vec![TabSnapshot {
+                        id: TabId::new(),
+                        title: "pwsh".into(),
+                        custom_title: None,
+                        pane: PaneSnapshot {
+                            id: PaneId::new(),
+                            shell_id: "pwsh".into(),
+                            cwd: PathBuf::from(r"C:\Projects\aeterm"),
+                            title: "pwsh".into(),
+                            scrollback_tail: vec![],
+                        },
+                    }],
+                },
+                SingleWorkspaceSnapshot {
+                    id: WorkspaceId::new(),
+                    name: "dormant-ws".into(),
+                    root_dir: PathBuf::from(r"C:\Projects\api"),
+                    active_tab: 0,
+                    collapsed: false,
+                    profile: WorkspaceProfile::default(),
+                    launch_template: vec![LaunchTabSpec {
+                        title: Some("Server".into()),
+                        shell_id: None,
+                        cwd: None,
+                        command: Some("cargo run".into()),
+                    }],
+                    tabs: Vec::new(),
+                },
+            ],
+        };
+
+        save_snapshot(&path, &snap).expect("save snapshot");
+        let loaded = load_snapshot(&path).expect("load snapshot");
+        assert_eq!(loaded.workspaces.len(), 2);
+
+        let active = &loaded.workspaces[0];
+        assert_eq!(active.profile.default_shell.as_deref(), Some("pwsh"));
+        assert_eq!(active.profile.env, vec![("FOO".into(), "bar".into())]);
+        assert_eq!(active.profile.init_command.as_deref(), Some("echo ready"));
+        assert_eq!(active.launch_template.len(), 2);
+        assert_eq!(active.launch_template[0].command.as_deref(), Some("agy"));
+        assert_eq!(
+            active.launch_template[1].cwd.as_deref(),
+            Some(Path::new("crates/app"))
+        );
+
+        let dormant = &loaded.workspaces[1];
+        assert!(dormant.tabs.is_empty());
+        assert_eq!(dormant.name, "dormant-ws");
+        assert_eq!(dormant.launch_template.len(), 1);
+        assert_eq!(dormant.launch_template[0].command.as_deref(), Some("cargo run"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -30,7 +30,9 @@ pub use input::{
     encode_alternate_scroll, encode_key, encode_mouse_event, encode_mouse_sgr, encode_paste,
     KeyInput, Modifiers,
 };
-pub use layout::{PaneId, Rect, Tab, TabId, Workspace, WorkspaceId};
+pub use layout::{
+    LaunchTabSpec, PaneId, Rect, Tab, TabId, Workspace, WorkspaceId, WorkspaceProfile,
+};
 pub use session::{
     LocalConPtyProvider, SessionConfig, SessionEvent, SessionEventCallback, SessionId,
     SessionProvider,

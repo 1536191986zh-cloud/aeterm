@@ -377,3 +377,24 @@ pub fn draw_palette(painter: &Painter, center: Pos2, color: Color32) {
         s,
     );
 }
+
+pub fn draw_play(painter: &Painter, center: Pos2, color: Color32, size: f32) {
+    let pts = vec![
+        Pos2::new(center.x - size * 0.42, center.y - size * 0.55),
+        Pos2::new(center.x + size * 0.58, center.y),
+        Pos2::new(center.x - size * 0.42, center.y + size * 0.55),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+pub fn draw_power_off(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    painter.circle_stroke(center, 4.4, s);
+    painter.line_segment(
+        [
+            Pos2::new(center.x, center.y - 5.4),
+            Pos2::new(center.x, center.y - 0.6),
+        ],
+        s,
+    );
+}

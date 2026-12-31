@@ -2,8 +2,9 @@ use crate::i18n;
 use crate::icons;
 use aeterm_agent_watch::AgentState;
 use aeterm_core::{
-    sanitize_dir_path, BackdropMode, CursorStyleConfig, HookInstallStatus, LanguageConfig, Rect,
-    ShellKind, ShellProfile, TabId, ThemeConfig, UiLocale, Workspace,
+    sanitize_dir_path, BackdropMode, CursorStyleConfig, HookInstallStatus, LanguageConfig,
+    LaunchTabSpec, Rect, ShellKind, ShellProfile, TabId, ThemeConfig, UiLocale, Workspace,
+    WorkspaceProfile,
 };
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
@@ -37,6 +38,10 @@ pub struct TabDisplayMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCmd {
     NewWorkspace,
+    EditCurrentWorkspace,
+    LaunchWorkspaceTemplate,
+    SaveWorkspaceTemplate,
+    CloseAllTabsInWorkspace,
     NewTab,
     DuplicateTab,
     CloseTab,
@@ -107,10 +112,29 @@ pub enum UiAction {
     InstallCodexHook,
     UninstallCodexHook,
     BrowseWorkspaceDir,
+    BrowseEditWorkspaceDir,
     CreateWorkspace {
         name: String,
         root_dir: PathBuf,
         create_dir_if_missing: bool,
+        start_dormant: bool,
+    },
+    OpenEditWorkspace(usize),
+    CaptureTemplateIntoEditor(usize),
+    UpdateWorkspaceSettings {
+        idx: usize,
+        name: String,
+        root_dir: PathBuf,
+        create_dir_if_missing: bool,
+        profile: WorkspaceProfile,
+        launch_template: Vec<LaunchTabSpec>,
+    },
+    LaunchWorkspaceTemplate(usize),
+    SaveWorkspaceTemplateFromCurrent(usize),
+    CloseAllTabsInWorkspace(usize),
+    MoveWorkspace {
+        from: usize,
+        to: usize,
     },
     RenameWorkspace {
         idx: usize,
@@ -320,6 +344,63 @@ enum InlineRenameResult {
     Cancel,
 }
 
+#[derive(Debug, Clone)]
+pub struct LaunchTabDraft {
+    pub title: String,
+    pub shell_id: Option<String>,
+    pub cwd: String,
+    pub command: String,
+}
+
+impl LaunchTabDraft {
+    pub fn from_spec(spec: &LaunchTabSpec) -> Self {
+        Self {
+            title: spec.title.clone().unwrap_or_default(),
+            shell_id: spec.shell_id.clone(),
+            cwd: spec
+                .cwd
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            command: spec.command.clone().unwrap_or_default(),
+        }
+    }
+
+    pub fn to_spec(&self) -> LaunchTabSpec {
+        let title = {
+            let t = self.title.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        let cwd = {
+            let c = self.cwd.trim();
+            (!c.is_empty()).then(|| PathBuf::from(c))
+        };
+        let command = {
+            let cmd = self.command.trim();
+            (!cmd.is_empty()).then(|| cmd.to_string())
+        };
+        LaunchTabSpec {
+            title,
+            shell_id: self.shell_id.clone(),
+            cwd,
+            command,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EditWorkspaceState {
+    pub ws_idx: usize,
+    pub name: String,
+    pub root_dir: String,
+    pub default_shell: Option<String>,
+    pub env_rows: Vec<(String, String)>,
+    pub init_command: String,
+    pub template_rows: Vec<LaunchTabDraft>,
+    pub error: Option<String>,
+    pub focus_pending: bool,
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub show_new_workspace: bool,
@@ -327,12 +408,15 @@ pub struct UiState {
     pub new_ws_name: String,
     pub new_ws_name_edited: bool,
     pub new_ws_dir: String,
+    pub new_ws_start_dormant: bool,
     pub new_ws_error: Option<String>,
+    pub editing_workspace: Option<EditWorkspaceState>,
     pub renaming_tab: Option<RenameTabState>,
     pub renaming_ws: Option<RenameWsState>,
     pub tab_switcher: Option<TabSwitcherState>,
     pub dragging_tab: Option<usize>,
     pub dragging_sidebar_tab: Option<(usize, usize)>,
+    pub dragging_workspace: Option<usize>,
     pub resizing_sidebar: bool,
     pub show_find: bool,
     pub find_focus_pending: bool,
@@ -376,6 +460,7 @@ impl UiState {
     pub fn any_modal_open(&self) -> bool {
         self.show_palette
             || self.show_new_workspace
+            || self.editing_workspace.is_some()
             || self.show_settings
             || self.renaming_tab.is_some()
             || self.renaming_ws.is_some()
@@ -396,6 +481,8 @@ pub struct UiFrameInput<'a> {
     pub active_shell_kind: ShellKind,
     /// Per-workspace, per-tab presentation metadata computed by `app.rs`.
     pub workspace_tabs_meta: &'a [Vec<TabDisplayMeta>],
+    /// Parallel to `workspaces`: number of unhydrated snapshot tabs awaiting lazy restore.
+    pub pending_workspace_tabs: &'a [usize],
     pub active_cwd: &'a str,
     pub active_display_offset: usize,
     pub config_path: &'a str,
@@ -670,20 +757,35 @@ pub fn draw_chrome(
                                             .input(|i| i.pointer.interact_pos())
                                             .or(sb_hover);
                                         let ws_count = input.workspaces.len();
+                                        let mut ws_header_rects: Vec<(usize, egui::Rect)> =
+                                            Vec::with_capacity(ws_count);
 
                                         for (ws_idx, ws) in input.workspaces.iter().enumerate() {
                                             let is_active_ws = ws_idx == input.active_workspace;
+                                            let pending_count = input
+                                                .pending_workspace_tabs
+                                                .get(ws_idx)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let is_dormant_ws =
+                                                ws.tabs.is_empty() && pending_count == 0;
+                                            let has_template = !ws.launch_template.is_empty();
                                             let ws_meta = input
                                                 .workspace_tabs_meta
                                                 .get(ws_idx)
                                                 .map(Vec::as_slice)
                                                 .unwrap_or(&[]);
 
-                                            // Non-overlapping 3-zone workspace header (34px)
+                                            // Non-overlapping workspace header (34px)
                                             let (ws_rect, _) = ui.allocate_exact_size(
                                                 Vec2::new(ui.available_width(), 34.0),
                                                 Sense::hover(),
                                             );
+                                            ws_header_rects.push((ws_idx, ws_rect));
+                                            let ws_hovered = sb_hover
+                                                .is_some_and(|pt| ws_rect.contains(pt));
+                                            let show_play_btn =
+                                                has_template && (ws_hovered || is_active_ws || is_dormant_ws);
                                             let chev_rect = egui::Rect::from_min_max(
                                                 ws_rect.min,
                                                 egui::pos2(ws_rect.min.x + 22.0, ws_rect.max.y),
@@ -692,9 +794,19 @@ pub fn draw_chrome(
                                                 egui::pos2(ws_rect.max.x - 24.0, ws_rect.min.y),
                                                 ws_rect.max,
                                             );
+                                            let play_rect = if show_play_btn {
+                                                Some(egui::Rect::from_min_max(
+                                                    egui::pos2(plus_rect.min.x - 22.0, ws_rect.min.y),
+                                                    egui::pos2(plus_rect.min.x, ws_rect.max.y),
+                                                ))
+                                            } else {
+                                                None
+                                            };
+                                            let main_right = play_rect
+                                                .map_or(plus_rect.min.x, |r| r.min.x);
                                             let main_rect = egui::Rect::from_min_max(
                                                 egui::pos2(chev_rect.max.x, ws_rect.min.y),
-                                                egui::pos2(plus_rect.min.x, ws_rect.max.y),
+                                                egui::pos2(main_right, ws_rect.max.y),
                                             );
 
                                             let is_renaming_ws = state
@@ -710,16 +822,27 @@ pub fn draw_chrome(
                                             let plus_id = ui.scope_id().with(("ws_plus", ws_idx));
                                             let plus_resp =
                                                 ui.interact(plus_rect, plus_id, Sense::click());
+                                            let play_resp = play_rect.map(|pr| {
+                                                ui.interact(
+                                                    pr,
+                                                    ui.scope_id().with(("ws_play", ws_idx)),
+                                                    Sense::click(),
+                                                )
+                                            });
                                             let main_resp = ui.interact(
                                                 main_rect,
                                                 ui.scope_id().with(("ws_main", ws_idx)),
-                                                Sense::click(),
+                                                Sense::click_and_drag(),
                                             );
+                                            if main_resp.drag_started() && !is_renaming_ws {
+                                                state.dragging_workspace = Some(ws_idx);
+                                            }
 
-                                            let ws_hovered = sb_hover
-                                                .is_some_and(|pt| ws_rect.contains(pt));
                                             let chev_hov = chev_resp.hovered();
                                             let plus_hov = plus_resp.hovered();
+                                            let play_hov = play_resp
+                                                .as_ref()
+                                                .is_some_and(|r| r.hovered());
 
                                             // 1. Background & active indicator drawn first (never over text)
                                             if is_active_ws {
@@ -805,6 +928,33 @@ pub fn draw_chrome(
                                                 3.6,
                                             );
 
+                                            if let Some(pr) = play_rect {
+                                                let play_inner = egui::Rect::from_center_size(
+                                                    pr.center(),
+                                                    Vec2::splat(20.0),
+                                                );
+                                                if play_hov {
+                                                    ui.painter().rect_filled(
+                                                        play_inner,
+                                                        CornerRadius::same(5),
+                                                        p.accent_soft,
+                                                    );
+                                                }
+                                                let play_col = if play_hov {
+                                                    p.accent
+                                                } else if is_dormant_ws || is_active_ws {
+                                                    p.text_secondary
+                                                } else {
+                                                    p.text_muted
+                                                };
+                                                icons::draw_play(
+                                                    ui.painter(),
+                                                    pr.center(),
+                                                    play_col,
+                                                    7.5,
+                                                );
+                                            }
+
                                             // 4. Folder icon + adaptive workspace name + collapsed badge/attention dot
                                             if is_renaming_ws {
                                                 if let Some(ref mut r) = state.renaming_ws {
@@ -858,7 +1008,60 @@ pub fn draw_chrome(
                                                 );
 
                                                 let mut name_right = main_rect.max.x - 4.0;
-                                                if ws.collapsed {
+                                                if is_dormant_ws {
+                                                    let badge_font = egui::FontId::proportional(9.6);
+                                                    let galley = ui.painter().layout_no_wrap(
+                                                        tr.ws_dormant_badge.to_string(),
+                                                        badge_font.clone(),
+                                                        p.text_muted,
+                                                    );
+                                                    let badge_w = (galley.size().x + 10.0).max(28.0);
+                                                    let badge_rect = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            main_rect.max.x - badge_w * 0.5 - 2.0,
+                                                            main_rect.center().y,
+                                                        ),
+                                                        Vec2::new(badge_w, 16.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        badge_rect,
+                                                        CornerRadius::same(4),
+                                                        p.keycap_bg,
+                                                    );
+                                                    ui.painter().text(
+                                                        badge_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        tr.ws_dormant_badge,
+                                                        badge_font,
+                                                        p.text_muted,
+                                                    );
+                                                    name_right = badge_rect.min.x - 6.0;
+                                                } else if pending_count > 0 {
+                                                    let count_str = pending_count.to_string();
+                                                    let badge_w =
+                                                        (count_str.len() as f32 * 6.5 + 10.0)
+                                                            .max(18.0);
+                                                    let badge_rect = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            main_rect.max.x - badge_w * 0.5 - 2.0,
+                                                            main_rect.center().y,
+                                                        ),
+                                                        Vec2::new(badge_w, 16.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        badge_rect,
+                                                        CornerRadius::same(4),
+                                                        p.keycap_bg,
+                                                    );
+                                                    ui.painter().text(
+                                                        badge_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        &count_str,
+                                                        egui::FontId::proportional(10.0),
+                                                        p.text_muted,
+                                                    );
+                                                    name_right = badge_rect.min.x - 6.0;
+                                                } else if ws.collapsed {
                                                     let has_waiting = ws_meta.iter().any(|m| {
                                                         m.agent_state == AgentState::WaitingApproval
                                                     });
@@ -941,8 +1144,16 @@ pub fn draw_chrome(
                                             // 5. Header actions
                                             let plus_resp = plus_resp
                                                 .on_hover_text(tr.sidebar_new_tab_tooltip);
+                                            let play_clicked = play_resp.is_some_and(|r| {
+                                                r.on_hover_text(tr.ws_launch_template_tooltip)
+                                                    .clicked()
+                                            });
                                             if chev_resp.clicked() {
                                                 actions.push(UiAction::ToggleWorkspaceCollapsed(
+                                                    ws_idx,
+                                                ));
+                                            } else if play_clicked {
+                                                actions.push(UiAction::LaunchWorkspaceTemplate(
                                                     ws_idx,
                                                 ));
                                             } else if plus_resp.clicked() {
@@ -952,6 +1163,9 @@ pub fn draw_chrome(
                                                 });
                                             } else if main_resp.clicked() && !is_renaming_ws {
                                                 actions.push(UiAction::SelectWorkspace(ws_idx));
+                                            }
+                                            if pending_count > 0 {
+                                                main_resp.clone().on_hover_text(tr.ws_pending_tooltip);
                                             }
 
                                             plus_resp.context_menu(|ui| {
@@ -975,6 +1189,12 @@ pub fn draw_chrome(
                                             });
 
                                             main_resp.context_menu(|ui| {
+                                                if ui.button(tr.menu_edit_workspace).clicked() {
+                                                    actions.push(UiAction::OpenEditWorkspace(
+                                                        ws_idx,
+                                                    ));
+                                                    ui.close();
+                                                }
                                                 if ui.button(tr.menu_rename).clicked() {
                                                     state.renaming_ws = Some(RenameWsState {
                                                         ws_idx,
@@ -988,6 +1208,40 @@ pub fn draw_chrome(
                                                         ws_idx,
                                                         shell_id: None,
                                                     });
+                                                    ui.close();
+                                                }
+                                                if has_template {
+                                                    let lbl = i18n::dormant_launch_template_label(
+                                                        input.locale,
+                                                        ws.launch_template.len(),
+                                                    );
+                                                    if ui.button(lbl).clicked() {
+                                                        actions.push(
+                                                            UiAction::LaunchWorkspaceTemplate(
+                                                                ws_idx,
+                                                            ),
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                }
+                                                if !ws.tabs.is_empty()
+                                                    && ui.button(tr.menu_save_template).clicked()
+                                                {
+                                                    actions.push(
+                                                        UiAction::SaveWorkspaceTemplateFromCurrent(
+                                                            ws_idx,
+                                                        ),
+                                                    );
+                                                    ui.close();
+                                                }
+                                                if (!ws.tabs.is_empty() || pending_count > 0)
+                                                    && ui.button(tr.menu_close_all_tabs).clicked()
+                                                {
+                                                    actions.push(
+                                                        UiAction::CloseAllTabsInWorkspace(
+                                                            ws_idx,
+                                                        ),
+                                                    );
                                                     ui.close();
                                                 }
                                                 if ui.button(tr.menu_open_in_explorer).clicked() {
@@ -1453,6 +1707,58 @@ pub fn draw_chrome(
                                             }
                                             ui.add_space(7.0);
                                         }
+
+                                        // Workspace drag-to-reorder drop indicator & commit
+                                        if let Some(from_ws) = state.dragging_workspace {
+                                            if let Some(pos) = drag_pos_sb {
+                                                let mut insert_pos = ws_header_rects.len();
+                                                for (i, &(_, rect)) in
+                                                    ws_header_rects.iter().enumerate()
+                                                {
+                                                    if pos.y < rect.center().y {
+                                                        insert_pos = i;
+                                                        break;
+                                                    }
+                                                }
+                                                if !ws_header_rects.is_empty() {
+                                                    let line_y = if let Some(&(_, r)) =
+                                                        ws_header_rects.get(insert_pos)
+                                                    {
+                                                        r.min.y - 2.0
+                                                    } else {
+                                                        ws_header_rects.last().unwrap().1.max.y
+                                                            + 2.0
+                                                    };
+                                                    let lx = ws_header_rects[0].1.min.x;
+                                                    let rx = ws_header_rects[0].1.max.x;
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            egui::pos2(lx, line_y),
+                                                            egui::pos2(rx, line_y),
+                                                        ],
+                                                        Stroke::new(2.0, p.accent),
+                                                    );
+                                                }
+                                                if !ui.input(|i| i.pointer.primary_down()) {
+                                                    let to_ws = if insert_pos > from_ws {
+                                                        insert_pos - 1
+                                                    } else {
+                                                        insert_pos
+                                                    };
+                                                    if to_ws != from_ws
+                                                        && to_ws < ws_header_rects.len()
+                                                    {
+                                                        actions.push(UiAction::MoveWorkspace {
+                                                            from: from_ws,
+                                                            to: to_ws,
+                                                        });
+                                                    }
+                                                    state.dragging_workspace = None;
+                                                }
+                                            } else if !ui.input(|i| i.pointer.primary_down()) {
+                                                state.dragging_workspace = None;
+                                            }
+                                        }
                                     });
                             });
                     },
@@ -1572,10 +1878,193 @@ pub fn draw_chrome(
             let drag_pos = ui.input(|i| i.pointer.interact_pos()).or(hover_pos);
 
             let right_chrome_w = CAPTION_BTN_WIDTH * 3.0 + 4.0;
-            let mut left_x = full_rect.min.x + 8.0;
+            let mut left_x = full_rect.min.x + 12.0;
 
-            // Expand sidebar button when sidebar is collapsed
-            if !input.show_sidebar {
+            // Right-aligned caption buttons (exact pixel-positioned)
+            let close_btn = egui::Rect::from_min_size(
+                egui::pos2(full_rect.max.x - CAPTION_BTN_WIDTH, full_rect.min.y),
+                Vec2::new(CAPTION_BTN_WIDTH, TOP_BAR_HEIGHT),
+            );
+            let max_btn = egui::Rect::from_min_size(
+                egui::pos2(close_btn.min.x - CAPTION_BTN_WIDTH, full_rect.min.y),
+                Vec2::new(CAPTION_BTN_WIDTH, TOP_BAR_HEIGHT),
+            );
+            let min_btn = egui::Rect::from_min_size(
+                egui::pos2(max_btn.min.x - CAPTION_BTN_WIDTH, full_rect.min.y),
+                Vec2::new(CAPTION_BTN_WIDTH, TOP_BAR_HEIGHT),
+            );
+            let mut right_limit = min_btn.min.x - 6.0;
+            let mut drag_start = left_x;
+            let show_cwd_pill = false;
+            let cwd_label = String::new();
+            let cwd_pill_w = 0.0;
+
+            if input.show_sidebar {
+                // Ultra-minimal Context Header (sidebar is the single navigation source of truth).
+                // Right-side utility buttons: Command Palette | Find
+                let pal_rect = egui::Rect::from_center_size(
+                    egui::pos2(right_limit - 14.0, full_rect.center().y),
+                    Vec2::splat(PILL_HEIGHT),
+                );
+                let pal_hov = hover_pos.is_some_and(|pt| pal_rect.contains(pt));
+                let pal_resp = ui.interact(
+                    pal_rect,
+                    Id::unique("topbar_ctx_palette"),
+                    Sense::click(),
+                );
+                if pal_hov {
+                    ui.painter().rect_filled(
+                        pal_rect,
+                        CornerRadius::same(7),
+                        p.surface_card_hover,
+                    );
+                }
+                icons::draw_palette(
+                    ui.painter(),
+                    pal_rect.center(),
+                    if pal_hov { p.text_primary } else { p.text_muted },
+                );
+                if pal_resp.on_hover_text(tr.topbar_palette_tooltip).clicked() {
+                    actions.push(UiAction::OpenPalette);
+                }
+                right_limit = pal_rect.min.x - 4.0;
+
+                let find_rect = egui::Rect::from_center_size(
+                    egui::pos2(right_limit - 14.0, full_rect.center().y),
+                    Vec2::splat(PILL_HEIGHT),
+                );
+                let find_hov = hover_pos.is_some_and(|pt| find_rect.contains(pt));
+                let find_resp =
+                    ui.interact(find_rect, Id::unique("topbar_ctx_find"), Sense::click());
+                if find_hov {
+                    ui.painter().rect_filled(
+                        find_rect,
+                        CornerRadius::same(7),
+                        p.surface_card_hover,
+                    );
+                }
+                icons::draw_search(
+                    ui.painter(),
+                    find_rect.center(),
+                    if find_hov { p.text_primary } else { p.text_muted },
+                );
+                if find_resp.on_hover_text(tr.topbar_find_tooltip).clicked() {
+                    actions.push(UiAction::OpenFind);
+                }
+                right_limit = find_rect.min.x - 10.0;
+
+                // Left context breadcrumb: Workspace Name · Active Tab Title (or Dormant badge)
+                if let Some(ws) = input.workspaces.get(input.active_workspace) {
+                    let avail_w = (right_limit - left_x).max(80.0);
+                    icons::draw_folder(
+                        ui.painter(),
+                        egui::pos2(left_x + 6.0, full_rect.center().y),
+                        p.accent,
+                    );
+                    let mut x = left_x + 20.0;
+                    let ws_font = egui::FontId::proportional(12.6);
+                    let ws_text = truncate_to_width(
+                        ui.painter(),
+                        &ws.name,
+                        ws_font.clone(),
+                        (avail_w * 0.42).max(60.0),
+                    );
+                    let ws_galley = ui.painter().layout_no_wrap(
+                        ws_text.clone(),
+                        ws_font,
+                        p.text_primary,
+                    );
+                    let ws_w = ws_galley.size().x;
+                    ui.painter().galley(
+                        egui::pos2(x, full_rect.center().y - ws_galley.size().y * 0.5),
+                        ws_galley,
+                        p.text_primary,
+                    );
+                    x += ws_w + 8.0;
+
+                    if let Some(active_tab) = ws.current_tab() {
+                        let sep_galley = ui.painter().layout_no_wrap(
+                            "·".to_string(),
+                            egui::FontId::proportional(13.0),
+                            p.text_muted,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(x, full_rect.center().y - sep_galley.size().y * 0.5),
+                            sep_galley,
+                            p.text_muted,
+                        );
+                        x += 12.0;
+
+                        let meta = input
+                            .workspace_tabs_meta
+                            .get(input.active_workspace)
+                            .and_then(|v| v.get(ws.active_tab));
+                        if let Some(m) = meta {
+                            if m.is_agent || m.exited || m.agent_state == AgentState::Error {
+                                draw_status_dot(
+                                    &ctx,
+                                    ui.painter(),
+                                    egui::pos2(x + 4.0, full_rect.center().y),
+                                    m.agent_state,
+                                    m.unread_attention,
+                                    m.exited,
+                                    &p,
+                                );
+                                x += 14.0;
+                            }
+                        }
+                        let title_raw = meta
+                            .map(|m| m.display_title.as_str())
+                            .unwrap_or_else(|| active_tab.display_title());
+                        let rem_w = (right_limit - x).max(40.0);
+                        let title_font = egui::FontId::proportional(12.4);
+                        let tab_label = truncate_to_width(
+                            ui.painter(),
+                            title_raw,
+                            title_font.clone(),
+                            rem_w,
+                        );
+                        let tab_galley =
+                            ui.painter()
+                                .layout_no_wrap(tab_label, title_font, p.text_secondary);
+                        let tw = tab_galley.size().x;
+                        ui.painter().galley(
+                            egui::pos2(x, full_rect.center().y - tab_galley.size().y * 0.5),
+                            tab_galley,
+                            p.text_secondary,
+                        );
+                        x += tw;
+                    } else {
+                        let badge_font = egui::FontId::proportional(10.0);
+                        let badge_galley = ui.painter().layout_no_wrap(
+                            tr.ws_dormant_badge.to_string(),
+                            badge_font.clone(),
+                            p.text_muted,
+                        );
+                        let bw = (badge_galley.size().x + 12.0).max(42.0);
+                        let badge_rect = egui::Rect::from_min_size(
+                            egui::pos2(x, full_rect.center().y - 9.0),
+                            Vec2::new(bw, 18.0),
+                        );
+                        ui.painter().rect_filled(
+                            badge_rect,
+                            CornerRadius::same(5),
+                            p.keycap_bg,
+                        );
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            tr.ws_dormant_badge,
+                            badge_font,
+                            p.text_muted,
+                        );
+                        x = badge_rect.max.x;
+                    }
+                    drag_start = x + 10.0;
+                }
+            } else {
+                // Sidebar collapsed fallback: restore expand button + top Tab strip
+                left_x = full_rect.min.x + 8.0;
                 let sb_btn = egui::Rect::from_center_size(
                     egui::pos2(left_x + 14.0, full_rect.center().y),
                     Vec2::splat(PILL_HEIGHT),
@@ -1592,107 +2081,108 @@ pub fn draw_chrome(
                     if hov { p.text_primary } else { p.text_muted },
                     false,
                 );
-                if resp.on_hover_text("Show sidebar (Ctrl+B)").clicked() {
+                if resp.on_hover_text(tr.topbar_show_sidebar_tooltip).clicked() {
                     actions.push(UiAction::ToggleSidebar);
                 }
                 left_x += 34.0;
-            }
 
-            // Optional CWD pill on the right (before caption buttons)
-            let cwd_label = if input.active_cwd.is_empty() {
-                String::new()
-            } else {
-                compact_cwd_label(input.active_cwd, 26)
-            };
-            let show_cwd_pill = !cwd_label.is_empty() && full_rect.width() > 620.0;
-            let cwd_pill_w = if show_cwd_pill {
-                (cwd_label.chars().count() as f32 * 6.4 + 34.0).clamp(90.0, 210.0)
-            } else {
-                0.0
-            };
+                let plus_split_w = 54.0;
+                let min_drag_w = 24.0;
+                let max_tab_strip_w = (full_rect.max.x
+                    - right_chrome_w
+                    - plus_split_w
+                    - min_drag_w
+                    - left_x)
+                    .max(120.0);
 
-            let plus_split_w = 54.0;
-            let min_drag_w = 24.0;
-            let max_tab_strip_w = (full_rect.max.x
-                - right_chrome_w
-                - cwd_pill_w
-                - if show_cwd_pill { 12.0 } else { 0.0 }
-                - plus_split_w
-                - min_drag_w
-                - left_x)
-                .max(120.0);
+                let mut strip_end_x = left_x;
+                if let Some(ws) = input.workspaces.get(input.active_workspace) {
+                    if ws.tabs.is_empty() {
+                        icons::draw_folder(
+                            ui.painter(),
+                            egui::pos2(left_x + 8.0, full_rect.center().y),
+                            p.text_muted,
+                        );
+                        let label = format!("{} · {}", ws.name, tr.ws_dormant_badge);
+                        let font = egui::FontId::proportional(12.2);
+                        let galley = ui.painter().layout_no_wrap(label, font, p.text_secondary);
+                        let w = galley.size().x.min(max_tab_strip_w);
+                        ui.painter().galley(
+                            egui::pos2(left_x + 22.0, full_rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            p.text_secondary,
+                        );
+                        strip_end_x = left_x + 26.0 + w;
+                    } else {
+                        let tab_n = ws.tabs.len().max(1);
+                        let tab_w = (max_tab_strip_w / tab_n as f32).clamp(132.0, 196.0);
+                        let strip_w = (tab_w * tab_n as f32).min(max_tab_strip_w);
+                        let strip_rect = egui::Rect::from_min_size(
+                            egui::pos2(left_x, full_rect.min.y),
+                            Vec2::new(strip_w, TOP_BAR_HEIGHT),
+                        );
+                        strip_end_x = strip_rect.max.x;
 
-            let mut strip_end_x = left_x;
-            if let Some(ws) = input.workspaces.get(input.active_workspace) {
-                let tab_n = ws.tabs.len().max(1);
-                let tab_w = (max_tab_strip_w / tab_n as f32).clamp(132.0, 196.0);
-                let strip_w = (tab_w * tab_n as f32).min(max_tab_strip_w);
-                let strip_rect = egui::Rect::from_min_size(
-                    egui::pos2(left_x, full_rect.min.y),
-                    Vec2::new(strip_w, TOP_BAR_HEIGHT),
-                );
-                strip_end_x = strip_rect.max.x;
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(strip_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("topbar_tabs_scroll")
+                                    .max_width(strip_w)
+                                    .max_height(TOP_BAR_HEIGHT)
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                    )
+                                    .show(ui, |ui| {
+                                        let mut tab_rects: Vec<(usize, egui::Rect)> =
+                                            Vec::with_capacity(ws.tabs.len());
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                            for (idx, tab) in ws.tabs.iter().enumerate() {
+                                                let is_active = idx == ws.active_tab;
+                                                let (slot_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(tab_w, TOP_BAR_HEIGHT),
+                                                    Sense::hover(),
+                                                );
+                                                let tab_rect = egui::Rect::from_center_size(
+                                                    egui::pos2(
+                                                        slot_rect.center().x,
+                                                        full_rect.center().y,
+                                                    ),
+                                                    Vec2::new((tab_w - 4.0).max(80.0), PILL_HEIGHT),
+                                                );
+                                                tab_rects.push((idx, tab_rect));
 
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(strip_rect)
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        egui::ScrollArea::horizontal()
-                            .id_salt("topbar_tabs_scroll")
-                            .max_width(strip_w)
-                            .max_height(TOP_BAR_HEIGHT)
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .show(ui, |ui| {
-                                let mut tab_rects: Vec<(usize, egui::Rect)> =
-                                    Vec::with_capacity(ws.tabs.len());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                                    for (idx, tab) in ws.tabs.iter().enumerate() {
-                                        let is_active = idx == ws.active_tab;
-                                        let (slot_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(tab_w, TOP_BAR_HEIGHT),
-                                            Sense::hover(),
-                                        );
-                                        let tab_rect = egui::Rect::from_center_size(
-                                            egui::pos2(
-                                                slot_rect.center().x,
-                                                full_rect.center().y,
-                                            ),
-                                            Vec2::new((tab_w - 4.0).max(80.0), PILL_HEIGHT),
-                                        );
-                                        tab_rects.push((idx, tab_rect));
+                                                let tab_hovered =
+                                                    hover_pos.is_some_and(|pt| tab_rect.contains(pt));
+                                                let resp = ui.interact(
+                                                    tab_rect,
+                                                    ui.scope_id().with(("tab_item", idx)),
+                                                    Sense::click_and_drag(),
+                                                );
+                                                let is_dragging_this = state.dragging_tab == Some(idx);
 
-                                        let tab_hovered =
-                                            hover_pos.is_some_and(|pt| tab_rect.contains(pt));
-                                        let resp = ui.interact(
-                                            tab_rect,
-                                            ui.scope_id().with(("tab_item", idx)),
-                                            Sense::click_and_drag(),
-                                        );
-                                        let is_dragging_this = state.dragging_tab == Some(idx);
-
-                                        if is_active {
-                                            ui.painter().rect_filled(
-                                                tab_rect,
-                                                CornerRadius::same(7),
-                                                p.surface_elevated,
-                                            );
-                                            ui.painter().rect_stroke(
-                                                tab_rect,
-                                                CornerRadius::same(7),
-                                                Stroke::new(1.0, p.border_strong),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                        } else if tab_hovered {
-                                            ui.painter().rect_filled(
-                                                tab_rect,
-                                                CornerRadius::same(7),
-                                                p.surface_card,
-                                            );
+                                                if is_active {
+                                                    ui.painter().rect_filled(
+                                                        tab_rect,
+                                                        CornerRadius::same(7),
+                                                        p.surface_elevated,
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        tab_rect,
+                                                        CornerRadius::same(7),
+                                                        Stroke::new(1.0, p.border_strong),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                } else if tab_hovered {
+                                                    ui.painter().rect_filled(
+                                                        tab_rect,
+                                                        CornerRadius::same(7),
+                                                        p.surface_card,
+                                                    );
                                         }
 
                                         if is_dragging_this {
@@ -1958,144 +2448,133 @@ pub fn draw_chrome(
                             });
                     },
                 );
-            }
+                    }
+                }
 
-            // Connected `[ + | ▾ ]` split-pill button vertically centered with tabs
-            let split_pill_x = strip_end_x + 4.0;
-            let split_pill_rect = egui::Rect::from_min_size(
-                egui::pos2(split_pill_x, full_rect.center().y - PILL_HEIGHT * 0.5),
-                Vec2::new(48.0, PILL_HEIGHT),
-            );
-            let plus_rect = egui::Rect::from_min_max(
-                split_pill_rect.min,
-                egui::pos2(split_pill_rect.min.x + 28.0, split_pill_rect.max.y),
-            );
-            let drop_rect = egui::Rect::from_min_max(
-                egui::pos2(split_pill_rect.min.x + 28.0, split_pill_rect.min.y),
-                split_pill_rect.max,
-            );
-            let plus_hov = hover_pos.is_some_and(|pt| plus_rect.contains(pt));
-            let drop_hov = hover_pos.is_some_and(|pt| drop_rect.contains(pt));
+                // Connected `[ + | ▾ ]` split-pill button vertically centered with tabs
+                let split_pill_x = strip_end_x + 4.0;
+                let split_pill_rect = egui::Rect::from_min_size(
+                    egui::pos2(split_pill_x, full_rect.center().y - PILL_HEIGHT * 0.5),
+                    Vec2::new(48.0, PILL_HEIGHT),
+                );
+                let plus_rect = egui::Rect::from_min_max(
+                    split_pill_rect.min,
+                    egui::pos2(split_pill_rect.min.x + 28.0, split_pill_rect.max.y),
+                );
+                let drop_rect = egui::Rect::from_min_max(
+                    egui::pos2(split_pill_rect.min.x + 28.0, split_pill_rect.min.y),
+                    split_pill_rect.max,
+                );
+                let plus_hov = hover_pos.is_some_and(|pt| plus_rect.contains(pt));
+                let drop_hov = hover_pos.is_some_and(|pt| drop_rect.contains(pt));
 
-            let plus_resp =
-                ui.interact(plus_rect, Id::unique("topbar_new_tab_plus"), Sense::click());
-            let drop_id = Id::unique("topbar_shell_dropdown");
-            let drop_resp = ui.interact(drop_rect, drop_id, Sense::click());
+                let plus_resp =
+                    ui.interact(plus_rect, Id::unique("topbar_new_tab_plus"), Sense::click());
+                let drop_id = Id::unique("topbar_shell_dropdown");
+                let drop_resp = ui.interact(drop_rect, drop_id, Sense::click());
 
-            if plus_hov {
-                ui.painter().rect_filled(
-                    plus_rect,
-                    CornerRadius {
-                        nw: 7,
-                        ne: 0,
-                        sw: 7,
-                        se: 0,
-                    },
-                    p.surface_card_hover,
+                if plus_hov {
+                    ui.painter().rect_filled(
+                        plus_rect,
+                        CornerRadius {
+                            nw: 7,
+                            ne: 0,
+                            sw: 7,
+                            se: 0,
+                        },
+                        p.surface_card_hover,
+                    );
+                }
+                if drop_hov {
+                    ui.painter().rect_filled(
+                        drop_rect,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 7,
+                            sw: 0,
+                            se: 7,
+                        },
+                        p.surface_card_hover,
+                    );
+                }
+                if plus_hov || drop_hov {
+                    ui.painter().rect_stroke(
+                        split_pill_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, p.border_subtle),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(plus_rect.max.x, plus_rect.min.y + 6.0),
+                            egui::pos2(plus_rect.max.x, plus_rect.max.y - 6.0),
+                        ],
+                        Stroke::new(1.0, p.border_subtle),
+                    );
+                }
+                icons::draw_plus(
+                    ui.painter(),
+                    plus_rect.center(),
+                    if plus_hov { p.text_primary } else { p.text_secondary },
+                    4.2,
                 );
-            }
-            if drop_hov {
-                ui.painter().rect_filled(
-                    drop_rect,
-                    CornerRadius {
-                        nw: 0,
-                        ne: 7,
-                        sw: 0,
-                        se: 7,
-                    },
-                    p.surface_card_hover,
+                icons::draw_chevron_down(
+                    ui.painter(),
+                    drop_rect.center(),
+                    if drop_hov { p.text_primary } else { p.text_muted },
                 );
-            }
-            if plus_hov || drop_hov {
-                ui.painter().rect_stroke(
-                    split_pill_rect,
-                    CornerRadius::same(7),
-                    Stroke::new(1.0, p.border_subtle),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(plus_rect.max.x, plus_rect.min.y + 6.0),
-                        egui::pos2(plus_rect.max.x, plus_rect.max.y - 6.0),
-                    ],
-                    Stroke::new(1.0, p.border_subtle),
-                );
-            }
-            icons::draw_plus(
-                ui.painter(),
-                plus_rect.center(),
-                if plus_hov { p.text_primary } else { p.text_secondary },
-                4.2,
-            );
-            icons::draw_chevron_down(
-                ui.painter(),
-                drop_rect.center(),
-                if drop_hov { p.text_primary } else { p.text_muted },
-            );
-            if plus_resp.on_hover_text("New tab (Ctrl+Shift+T)").clicked() {
-                actions.push(UiAction::NewTab(None));
-            }
-            egui::Popup::menu(&drop_resp)
-                .id(drop_id.with("popup"))
-                .show(|ui| {
-                    ui.set_min_width(200.0);
-                    ui.label(RichText::new(tr.profiles).size(10.0).strong().color(p.text_muted));
-                    ui.add_space(2.0);
-                    for shell in input.shells {
-                        let col = shell_accent(shell.kind, &p);
-                        let (r, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width().max(180.0), 26.0),
-                            Sense::click(),
-                        );
-                        if resp.hovered() {
-                            ui.painter()
-                                .rect_filled(r, CornerRadius::same(6), p.surface_card_hover);
+                if plus_resp.on_hover_text(tr.topbar_new_tab_tooltip).clicked() {
+                    actions.push(UiAction::NewTab(None));
+                }
+                egui::Popup::menu(&drop_resp)
+                    .id(drop_id.with("popup"))
+                    .show(|ui| {
+                        ui.set_min_width(200.0);
+                        ui.label(RichText::new(tr.profiles).size(10.0).strong().color(p.text_muted));
+                        ui.add_space(2.0);
+                        for shell in input.shells {
+                            let col = shell_accent(shell.kind, &p);
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().max(180.0), 26.0),
+                                Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(r, CornerRadius::same(6), p.surface_card_hover);
+                            }
+                            icons::draw_shell_icon(
+                                ui.painter(),
+                                egui::pos2(r.min.x + 12.0, r.center().y),
+                                shell.kind,
+                                col,
+                            );
+                            ui.painter().text(
+                                egui::pos2(r.min.x + 28.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &shell.name,
+                                egui::FontId::proportional(12.2),
+                                p.text_primary,
+                            );
+                            if resp.on_hover_text(&shell.program).clicked() {
+                                actions.push(UiAction::NewTab(Some(shell.id.clone())));
+                                ui.close();
+                            }
                         }
-                        icons::draw_shell_icon(
-                            ui.painter(),
-                            egui::pos2(r.min.x + 12.0, r.center().y),
-                            shell.kind,
-                            col,
-                        );
-                        ui.painter().text(
-                            egui::pos2(r.min.x + 28.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &shell.name,
-                            egui::FontId::proportional(12.2),
-                            p.text_primary,
-                        );
-                        if resp.on_hover_text(&shell.program).clicked() {
-                            actions.push(UiAction::NewTab(Some(shell.id.clone())));
+                        ui.separator();
+                        if ui.button(tr.menu_command_palette).clicked() {
+                            actions.push(UiAction::OpenPalette);
                             ui.close();
                         }
-                    }
-                    ui.separator();
-                    if ui.button(tr.menu_command_palette).clicked() {
-                        actions.push(UiAction::OpenPalette);
-                        ui.close();
-                    }
-                    if ui.button(tr.menu_settings).clicked() {
-                        actions.push(UiAction::ToggleSettings);
-                        ui.close();
-                    }
-                });
+                        if ui.button(tr.menu_settings).clicked() {
+                            actions.push(UiAction::ToggleSettings);
+                            ui.close();
+                        }
+                    });
+                drag_start = split_pill_rect.max.x + 6.0;
+            }
 
-            // Right-aligned caption buttons (exact pixel-positioned)
-            let close_btn = egui::Rect::from_min_size(
-                egui::pos2(full_rect.max.x - CAPTION_BTN_WIDTH, full_rect.min.y),
-                Vec2::new(CAPTION_BTN_WIDTH, TOP_BAR_HEIGHT),
-            );
-            let max_btn = egui::Rect::from_min_size(
-                egui::pos2(close_btn.min.x - CAPTION_BTN_WIDTH, full_rect.min.y),
-                Vec2::new(CAPTION_BTN_WIDTH, TOP_BAR_HEIGHT),
-            );
-            let min_btn = egui::Rect::from_min_size(
-                egui::pos2(max_btn.min.x - CAPTION_BTN_WIDTH, full_rect.min.y),
-                Vec2::new(CAPTION_BTN_WIDTH, TOP_BAR_HEIGHT),
-            );
-
-            // Optional CWD copy badge
-            let mut right_limit = min_btn.min.x - 6.0;
+            // Optional CWD copy badge (unused in ultra-minimal context header)
+            let _ = (&cwd_label, cwd_pill_w);
             if show_cwd_pill {
                 let cwd_rect = egui::Rect::from_min_size(
                     egui::pos2(
@@ -2154,7 +2633,6 @@ pub fn draw_chrome(
             }
 
             // Draggable spacer in topbar
-            let drag_start = split_pill_rect.max.x + 6.0;
             if right_limit > drag_start {
                 let drag_rect = egui::Rect::from_min_max(
                     egui::pos2(drag_start, full_rect.min.y),
@@ -2244,6 +2722,178 @@ pub fn draw_chrome(
     // ─── 3. Central Transparent Terminal Viewport (NO Bottom Status Bar!) ────
     // Leave root_ui's remaining rect unconsumed so egui_wants_pointer_input() stays false over the terminal.
     let central = ui.available_rect_before_wrap();
+
+    // ─── 3.5 Dormant Workspace Empty-State Guide ─────────────────────────────
+    if !state.any_modal_open() {
+        if let Some(ws) = input.workspaces.get(input.active_workspace) {
+            let pending_count = input
+                .pending_workspace_tabs
+                .get(input.active_workspace)
+                .copied()
+                .unwrap_or(0);
+            if ws.tabs.is_empty() && pending_count == 0 {
+                let ws_idx = input.active_workspace;
+                let has_template = !ws.launch_template.is_empty();
+                let center_pos = central.center();
+                egui::Area::new(Id::unique("dormant_ws_guide"))
+                    .order(egui::Order::Background)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .fixed_pos(center_pos)
+                    .show(&ctx, |ui| {
+                        Frame::NONE
+                            .fill(p.surface_card)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::symmetric(28, 24))
+                            .show(ui, |ui| {
+                                ui.set_max_width(440.0);
+                                ui.vertical_centered(|ui| {
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        ic_r,
+                                        CornerRadius::same(10),
+                                        p.accent_soft,
+                                    );
+                                    icons::draw_power_off(
+                                        ui.painter(),
+                                        ic_r.center(),
+                                        p.accent,
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(&ws.name)
+                                            .size(18.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(truncate_path(
+                                            &ws.root_dir.to_string_lossy(),
+                                            52,
+                                        ))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.text_muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(tr.dormant_subtitle)
+                                            .size(12.2)
+                                            .color(p.text_secondary),
+                                    );
+                                    if !ws.profile.is_empty() {
+                                        ui.add_space(10.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                            if let Some(ref sh) = ws.profile.default_shell {
+                                                draw_keycap(
+                                                    ui,
+                                                    &format!("{}: {sh}", tr.dormant_profile_shell),
+                                                    &p,
+                                                );
+                                            }
+                                            if !ws.profile.env.is_empty() {
+                                                draw_keycap(
+                                                    ui,
+                                                    &format!(
+                                                        "{} {}",
+                                                        ws.profile.env.len(),
+                                                        tr.dormant_profile_env_suffix
+                                                    ),
+                                                    &p,
+                                                );
+                                            }
+                                            if let Some(ref init) = ws.profile.init_command {
+                                                draw_keycap(
+                                                    ui,
+                                                    &format!(
+                                                        "{}: {}",
+                                                        tr.dormant_profile_init,
+                                                        truncate_label(init, 22)
+                                                    ),
+                                                    &p,
+                                                );
+                                            }
+                                        });
+                                    }
+                                    ui.add_space(16.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if has_template {
+                                            let lbl = i18n::dormant_launch_template_label(
+                                                input.locale,
+                                                ws.launch_template.len(),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(lbl).color(Color32::WHITE),
+                                                    )
+                                                    .fill(p.accent)
+                                                    .stroke(Stroke::NONE)
+                                                    .min_size(Vec2::new(136.0, 32.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(UiAction::LaunchWorkspaceTemplate(
+                                                    ws_idx,
+                                                ));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(tr.dormant_new_terminal)
+                                                        .min_size(Vec2::new(108.0, 32.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(UiAction::NewTabInWorkspace {
+                                                    ws_idx,
+                                                    shell_id: None,
+                                                });
+                                            }
+                                        } else if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(tr.dormant_new_terminal)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(p.accent)
+                                                .stroke(Stroke::NONE)
+                                                .min_size(Vec2::new(124.0, 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::NewTabInWorkspace {
+                                                ws_idx,
+                                                shell_id: None,
+                                            });
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(tr.dormant_edit_workspace)
+                                                    .min_size(Vec2::new(112.0, 32.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::OpenEditWorkspace(ws_idx));
+                                        }
+                                    });
+                                    if !has_template && ws.profile.is_empty() {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(tr.dormant_no_template_hint)
+                                                .size(10.8)
+                                                .color(p.text_muted),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+            }
+        }
+    }
 
     // ─── 4. Non-Intrusive Floating Capsules inside Terminal Viewport ─────────
     let zoom_pct = (input.font_size / input.base_font_size.max(1.0) * 100.0).round();
@@ -3577,10 +4227,19 @@ pub fn draw_chrome(
                                 name: state.new_ws_name.trim().to_string(),
                                 root_dir: sanitized.clone(),
                                 create_dir_if_missing: false,
+                                start_dormant: state.new_ws_start_dormant,
                             });
                         }
 
-                        ui.add_space(16.0);
+                        ui.add_space(10.0);
+                        ui.checkbox(
+                            &mut state.new_ws_start_dormant,
+                            RichText::new(tr.ws_start_dormant_label)
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        );
+
+                        ui.add_space(14.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if !dir_empty && dir_is_dir {
@@ -3599,6 +4258,7 @@ pub fn draw_chrome(
                                         name: state.new_ws_name.trim().to_string(),
                                         root_dir: sanitized.clone(),
                                         create_dir_if_missing: false,
+                                        start_dormant: state.new_ws_start_dormant,
                                     });
                                 }
                             } else if !dir_empty && !dir_exists {
@@ -3618,6 +4278,7 @@ pub fn draw_chrome(
                                         name: state.new_ws_name.trim().to_string(),
                                         root_dir: sanitized.clone(),
                                         create_dir_if_missing: true,
+                                        start_dormant: state.new_ws_start_dormant,
                                     });
                                 }
                             } else {
@@ -3641,6 +4302,491 @@ pub fn draw_chrome(
                         });
                     });
             });
+    }
+
+    // ─── 9.5 Edit Workspace Settings Modal ───────────────────────────────────
+    if state.editing_workspace.is_some() {
+        let mut close_editor = false;
+        if draw_modal_scrim(&ctx, "edit_ws_scrim", &p)
+            || ui.input(|i| i.key_pressed(Key::Escape))
+        {
+            close_editor = true;
+        }
+        if !close_editor {
+            let mut capture_ws: Option<usize> = None;
+            let mut submit_action: Option<UiAction> = None;
+            if let Some(ref mut ed) = state.editing_workspace {
+                let ws_has_tabs = input
+                    .workspaces
+                    .get(ed.ws_idx)
+                    .is_some_and(|w| !w.tabs.is_empty());
+                let sanitized = sanitize_dir_path(&ed.root_dir);
+                let dir_empty = sanitized.as_os_str().is_empty();
+                let dir_exists = !dir_empty && sanitized.exists();
+                let dir_is_dir = dir_exists && sanitized.is_dir();
+
+                egui::Area::new(Id::unique("edit_workspace_modal"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(&ctx, |ui| {
+                        Frame::NONE
+                            .fill(p.overlay_bg)
+                            .stroke(Stroke::new(1.0, p.border_strong))
+                            .corner_radius(CornerRadius::same(13))
+                            .inner_margin(Margin::symmetric(22, 18))
+                            .shadow(egui::Shadow {
+                                offset: [0, 16],
+                                blur: 44,
+                                spread: 0,
+                                color: Color32::from_black_alpha(170),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(560.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(tr.ws_edit_title)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (cr, cresp) = ui.allocate_exact_size(
+                                            Vec2::splat(22.0),
+                                            Sense::click(),
+                                        );
+                                        if cresp.hovered() {
+                                            ui.painter().rect_filled(
+                                                cr,
+                                                CornerRadius::same(5),
+                                                p.surface_card_hover,
+                                            );
+                                        }
+                                        icons::draw_close(
+                                            ui.painter(),
+                                            cr.center(),
+                                            if cresp.hovered() {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            },
+                                            4.2,
+                                        );
+                                        if cresp.clicked() {
+                                            close_editor = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(10.0);
+
+                                let max_body_h = (ctx.content_rect().height() - 210.0).max(200.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("edit_ws_body_scroll")
+                                    .max_height(max_body_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        // Section: General
+                                        ui.label(
+                                            RichText::new(tr.ws_section_general)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(p.text_muted),
+                                        );
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            RichText::new(tr.new_ws_name_label)
+                                                .size(11.0)
+                                                .color(p.text_secondary),
+                                        );
+                                        let name_te = ui.add(
+                                            egui::TextEdit::singleline(&mut ed.name)
+                                                .hint_text(tr.new_ws_name_hint)
+                                                .desired_width(544.0)
+                                                .margin(Margin::symmetric(8, 6)),
+                                        );
+                                        if ed.focus_pending {
+                                            name_te.request_focus();
+                                            ed.focus_pending = false;
+                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(tr.new_ws_dir_label)
+                                                .size(11.0)
+                                                .color(p.text_secondary),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            let dir_te = ui.add(
+                                                egui::TextEdit::singleline(&mut ed.root_dir)
+                                                    .hint_text(tr.new_ws_dir_hint)
+                                                    .desired_width(452.0)
+                                                    .margin(Margin::symmetric(8, 6)),
+                                            );
+                                            if dir_te.changed() {
+                                                ed.error = None;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(tr.new_ws_browse)
+                                                        .min_size(Vec2::new(80.0, 28.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(UiAction::BrowseEditWorkspaceDir);
+                                            }
+                                        });
+                                        if let Some(ref err) = ed.error {
+                                            ui.label(
+                                                RichText::new(err).size(11.0).color(p.toast_err),
+                                            );
+                                        } else if dir_is_dir {
+                                            ui.label(
+                                                RichText::new(tr.new_ws_dir_found)
+                                                    .size(10.8)
+                                                    .color(p.toast_fg),
+                                            );
+                                        } else if dir_exists {
+                                            ui.label(
+                                                RichText::new(tr.new_ws_dir_is_file)
+                                                    .size(10.8)
+                                                    .color(p.toast_err),
+                                            );
+                                        } else if !dir_empty {
+                                            ui.label(
+                                                RichText::new(tr.new_ws_dir_missing)
+                                                    .size(10.8)
+                                                    .color(p.toast_err),
+                                            );
+                                        }
+
+                                        ui.add_space(14.0);
+                                        ui.separator();
+                                        ui.add_space(10.0);
+
+                                        // Section: Workspace Profile
+                                        ui.label(
+                                            RichText::new(tr.ws_section_profile)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(p.text_muted),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(tr.ws_default_shell_label)
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                            let current_sh_label = ed
+                                                .default_shell
+                                                .as_deref()
+                                                .and_then(|id| {
+                                                    input
+                                                        .shells
+                                                        .iter()
+                                                        .find(|s| s.id == id)
+                                                        .map(|s| s.name.as_str())
+                                                        .or(Some(id))
+                                                })
+                                                .unwrap_or(tr.ws_global_default);
+                                            egui::ComboBox::from_id_salt("edit_ws_shell_combo")
+                                                .selected_text(current_sh_label)
+                                                .width(220.0)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            ed.default_shell.is_none(),
+                                                            tr.ws_global_default,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ed.default_shell = None;
+                                                    }
+                                                    for sh in input.shells {
+                                                        if ui
+                                                            .selectable_label(
+                                                                ed.default_shell.as_deref()
+                                                                    == Some(sh.id.as_str()),
+                                                                &sh.name,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            ed.default_shell = Some(sh.id.clone());
+                                                        }
+                                                    }
+                                                });
+                                        });
+
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(tr.ws_init_cmd_label)
+                                                .size(11.5)
+                                                .color(p.text_secondary),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut ed.init_command)
+                                                .hint_text(tr.ws_init_cmd_hint)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(544.0)
+                                                .margin(Margin::symmetric(8, 6)),
+                                        );
+
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(tr.ws_env_label)
+                                                    .size(11.5)
+                                                    .color(p.text_secondary),
+                                            );
+                                            if ui.small_button(tr.ws_env_add).clicked() {
+                                                ed.env_rows.push((String::new(), String::new()));
+                                            }
+                                        });
+                                        let mut remove_env_idx: Option<usize> = None;
+                                        for (i, (k, v)) in ed.env_rows.iter_mut().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(k)
+                                                        .id_salt(("ed_env_k", i))
+                                                        .hint_text(tr.ws_env_key_hint)
+                                                        .font(egui::TextStyle::Monospace)
+                                                        .desired_width(180.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new("=").color(p.text_muted),
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(v)
+                                                        .id_salt(("ed_env_v", i))
+                                                        .hint_text(tr.ws_env_val_hint)
+                                                        .font(egui::TextStyle::Monospace)
+                                                        .desired_width(290.0),
+                                                );
+                                                if ui.small_button("×").clicked() {
+                                                    remove_env_idx = Some(i);
+                                                }
+                                            });
+                                        }
+                                        if let Some(i) = remove_env_idx {
+                                            ed.env_rows.remove(i);
+                                        }
+
+                                        ui.add_space(14.0);
+                                        ui.separator();
+                                        ui.add_space(10.0);
+
+                                        // Section: Launch Template
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(tr.ws_section_template)
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button(tr.ws_template_add).clicked()
+                                                    {
+                                                        ed.template_rows.push(LaunchTabDraft {
+                                                            title: String::new(),
+                                                            shell_id: None,
+                                                            cwd: String::new(),
+                                                            command: String::new(),
+                                                        });
+                                                    }
+                                                    if ws_has_tabs
+                                                        && ui
+                                                            .small_button(tr.ws_template_capture)
+                                                            .clicked()
+                                                    {
+                                                        capture_ws = Some(ed.ws_idx);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        if ed.template_rows.is_empty() {
+                                            ui.label(
+                                                RichText::new(tr.ws_template_empty)
+                                                    .size(11.2)
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+                                        let row_count = ed.template_rows.len();
+                                        let mut tpl_remove: Option<usize> = None;
+                                        let mut tpl_swap: Option<(usize, usize)> = None;
+                                        for (i, row) in ed.template_rows.iter_mut().enumerate() {
+                                            Frame::NONE
+                                                .fill(p.surface_card)
+                                                .corner_radius(CornerRadius::same(7))
+                                                .inner_margin(Margin::symmetric(8, 6))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut row.title,
+                                                            )
+                                                            .id_salt(("tpl_title", i))
+                                                            .hint_text(tr.ws_tpl_title_hint)
+                                                            .desired_width(170.0),
+                                                        );
+                                                        let sh_lbl = row
+                                                            .shell_id
+                                                            .as_deref()
+                                                            .and_then(|id| {
+                                                                input
+                                                                    .shells
+                                                                    .iter()
+                                                                    .find(|s| s.id == id)
+                                                                    .map(|s| s.name.as_str())
+                                                                    .or(Some(id))
+                                                            })
+                                                            .unwrap_or(tr.ws_ws_default);
+                                                        egui::ComboBox::from_id_salt((
+                                                            "tpl_shell",
+                                                            i,
+                                                        ))
+                                                        .selected_text(sh_lbl)
+                                                        .width(150.0)
+                                                        .show_ui(ui, |ui| {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    row.shell_id.is_none(),
+                                                                    tr.ws_ws_default,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                row.shell_id = None;
+                                                            }
+                                                            for sh in input.shells {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        row.shell_id.as_deref()
+                                                                            == Some(sh.id.as_str()),
+                                                                        &sh.name,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    row.shell_id =
+                                                                        Some(sh.id.clone());
+                                                                }
+                                                            }
+                                                        });
+                                                        if i > 0
+                                                            && ui.small_button("↑").clicked()
+                                                        {
+                                                            tpl_swap = Some((i, i - 1));
+                                                        }
+                                                        if i + 1 < row_count
+                                                            && ui.small_button("↓").clicked()
+                                                        {
+                                                            tpl_swap = Some((i, i + 1));
+                                                        }
+                                                        if ui.small_button("×").clicked() {
+                                                            tpl_remove = Some(i);
+                                                        }
+                                                    });
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut row.command,
+                                                            )
+                                                            .id_salt(("tpl_cmd", i))
+                                                            .hint_text(tr.ws_tpl_cmd_hint)
+                                                            .font(egui::TextStyle::Monospace)
+                                                            .desired_width(275.0),
+                                                        );
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(&mut row.cwd)
+                                                                .id_salt(("tpl_cwd", i))
+                                                                .hint_text(tr.ws_tpl_cwd_hint)
+                                                                .font(egui::TextStyle::Monospace)
+                                                                .desired_width(235.0),
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                        if let Some((a, b)) = tpl_swap {
+                                            ed.template_rows.swap(a, b);
+                                        }
+                                        if let Some(i) = tpl_remove {
+                                            ed.template_rows.remove(i);
+                                        }
+                                    });
+
+                                ui.add_space(14.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if !dir_empty && (dir_is_dir || !dir_exists) {
+                                        let label = if dir_is_dir {
+                                            tr.ws_save
+                                        } else {
+                                            tr.ws_create_and_save
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(label).color(Color32::WHITE),
+                                                )
+                                                .fill(p.accent)
+                                                .stroke(Stroke::NONE)
+                                                .min_size(Vec2::new(96.0, 30.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            submit_action =
+                                                Some(UiAction::UpdateWorkspaceSettings {
+                                                    idx: ed.ws_idx,
+                                                    name: ed.name.clone(),
+                                                    root_dir: sanitized.clone(),
+                                                    create_dir_if_missing: !dir_exists,
+                                                    profile: WorkspaceProfile {
+                                                        default_shell: ed.default_shell.clone(),
+                                                        env: ed.env_rows.clone(),
+                                                        init_command: {
+                                                            let t = ed.init_command.trim();
+                                                            (!t.is_empty()).then(|| t.to_string())
+                                                        },
+                                                    },
+                                                    launch_template: ed
+                                                        .template_rows
+                                                        .iter()
+                                                        .map(LaunchTabDraft::to_spec)
+                                                        .collect(),
+                                                });
+                                        }
+                                    } else {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new(tr.ws_save)
+                                                .min_size(Vec2::new(84.0, 30.0)),
+                                        );
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(tr.new_ws_cancel)
+                                                .min_size(Vec2::new(76.0, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        close_editor = true;
+                                    }
+                                });
+                            });
+                    });
+            }
+            if let Some(ws_idx) = capture_ws {
+                actions.push(UiAction::CaptureTemplateIntoEditor(ws_idx));
+            }
+            if let Some(act) = submit_action {
+                actions.push(act);
+            }
+        }
+        if close_editor {
+            state.editing_workspace = None;
+        }
     }
 
     // ─── 10. MRU Tab Switcher Floating Card (`Ctrl+Tab`) ─────────────────────
@@ -4408,6 +5554,10 @@ struct PaletteItem {
 fn all_palette_items() -> Vec<PaletteItem> {
     vec![
         PaletteItem { category: "Workspace", label: "New Workspace", shortcut: "Ctrl+Shift+N", cmd: PaletteCmd::NewWorkspace },
+        PaletteItem { category: "Workspace", label: "Edit Current Workspace", shortcut: "", cmd: PaletteCmd::EditCurrentWorkspace },
+        PaletteItem { category: "Workspace", label: "Launch Workspace Template", shortcut: "", cmd: PaletteCmd::LaunchWorkspaceTemplate },
+        PaletteItem { category: "Workspace", label: "Save Current Tabs as Template", shortcut: "", cmd: PaletteCmd::SaveWorkspaceTemplate },
+        PaletteItem { category: "Workspace", label: "Close All Terminals (Dormant)", shortcut: "", cmd: PaletteCmd::CloseAllTabsInWorkspace },
         PaletteItem { category: "Tab", label: "New Tab", shortcut: "Ctrl+Shift+T", cmd: PaletteCmd::NewTab },
         PaletteItem { category: "Tab", label: "Duplicate Tab", shortcut: "", cmd: PaletteCmd::DuplicateTab },
         PaletteItem { category: "Tab", label: "Close Tab", shortcut: "Ctrl+Shift+W", cmd: PaletteCmd::CloseTab },
@@ -4466,29 +5616,20 @@ fn truncate_path(s: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-fn compact_cwd_label(s: &str, max_chars: usize) -> String {
-    let parts: Vec<&str> = s.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 2 {
-        let joined = format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-        if joined.chars().count() <= max_chars {
-            return joined;
-        }
-    }
-    truncate_path(s, max_chars)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use aeterm_core::{PaneId, Tab};
     use egui::{Event, PointerButton, Pos2, RawInput};
 
-    fn run_chrome_frame(
+    fn run_chrome_frame_opts(
         ctx: &Context,
         state: &mut UiState,
         workspaces: &[Workspace],
         theme: &ThemeConfig,
         pointer: Option<Pos2>,
+        show_sidebar: bool,
+        pending_workspace_tabs: &[usize],
     ) -> UiFrameOutput {
         let mut raw = RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -4535,7 +5676,7 @@ mod tests {
                     active_workspace: 0,
                     shells: &[],
                     available_mono_fonts: &[],
-                    show_sidebar: true,
+                    show_sidebar,
                     sidebar_width: 236.0,
                     backdrop: BackdropMode::MicaAlt,
                     background_opacity: 0.98,
@@ -4543,6 +5684,7 @@ mod tests {
                     maximized: false,
                     active_shell_kind: ShellKind::Pwsh,
                     workspace_tabs_meta: &workspace_tabs_meta,
+                    pending_workspace_tabs,
                     active_cwd: r"C:\Projects\aeterm",
                     active_display_offset: 0,
                     config_path: r"C:\Users\demo\config.toml",
@@ -4566,6 +5708,17 @@ mod tests {
         });
         full.drop_without_applying_deltas();
         out.expect("ui output")
+    }
+
+    fn run_chrome_frame(
+        ctx: &Context,
+        state: &mut UiState,
+        workspaces: &[Workspace],
+        theme: &ThemeConfig,
+        pointer: Option<Pos2>,
+    ) -> UiFrameOutput {
+        let pending = vec![0usize; workspaces.len()];
+        run_chrome_frame_opts(ctx, state, workspaces, theme, pointer, true, &pending)
     }
 
     #[test]
@@ -4654,10 +5807,81 @@ mod tests {
 
         let term_center = Pos2::new(vp.x + vp.width * 0.5, vp.y + vp.height * 0.5);
         run_chrome_frame(&ctx, &mut state, &workspaces, &theme, Some(term_center));
+        // Collapsed sidebar falls back to top tab strip and still preserves viewport.
+        let layout_collapsed = run_chrome_frame_opts(
+            &ctx,
+            &mut state,
+            &workspaces,
+            &theme,
+            None,
+            false,
+            &[0],
+        );
+        let vpc = layout_collapsed.terminal_viewport_logical;
+        assert!(vpc.x < 1.0 && vpc.width > 1200.0 && vpc.height > 700.0);
+        let term_center_c = Pos2::new(vpc.x + vpc.width * 0.5, vpc.y + vpc.height * 0.5);
+        run_chrome_frame_opts(
+            &ctx,
+            &mut state,
+            &workspaces,
+            &theme,
+            Some(term_center_c),
+            false,
+            &[0],
+        );
         assert!(
             !ctx.is_pointer_over_egui(),
-            "many tabs must not swallow terminal viewport"
+            "collapsed-sidebar topbar tabs must not swallow terminal viewport"
         );
+    }
+
+    #[test]
+    fn dormant_workspace_renders_guide_and_preserves_viewport_rect() {
+        let ctx = Context::default();
+        ctx.set_fonts(FontDefinitions::empty());
+        let mut state = UiState::default();
+        let theme = ThemeConfig::obsidian();
+        let mut ws = Workspace::new_dormant("api-server", PathBuf::from(r"C:\Projects\api-server"));
+        ws.profile = WorkspaceProfile {
+            default_shell: Some("pwsh".into()),
+            env: vec![("RUST_LOG".into(), "info".into())],
+            init_command: Some("echo ready".into()),
+        };
+        ws.launch_template = vec![LaunchTabSpec {
+            title: Some("Agent".into()),
+            shell_id: Some("pwsh".into()),
+            cwd: None,
+            command: Some("agy".into()),
+        }];
+
+        let out_open =
+            run_chrome_frame_opts(&ctx, &mut state, &[ws.clone()], &theme, None, true, &[0]);
+        assert!(out_open.terminal_viewport_logical.x >= 230.0);
+        assert!(out_open.terminal_viewport_logical.height > 700.0);
+        assert!(!out_open.egui_wants_keyboard);
+
+        let out_collapsed =
+            run_chrome_frame_opts(&ctx, &mut state, &[ws], &theme, None, false, &[0]);
+        assert!(out_collapsed.terminal_viewport_logical.x < 1.0);
+        assert!(out_collapsed.terminal_viewport_logical.width > 1200.0);
+    }
+
+    #[test]
+    fn editing_workspace_modal_claims_keyboard_focus() {
+        let mut state = UiState::default();
+        assert!(!state.any_modal_open());
+        state.editing_workspace = Some(EditWorkspaceState {
+            ws_idx: 0,
+            name: "aeterm".into(),
+            root_dir: r"C:\Projects\aeterm".into(),
+            default_shell: None,
+            env_rows: Vec::new(),
+            init_command: String::new(),
+            template_rows: Vec::new(),
+            error: None,
+            focus_pending: false,
+        });
+        assert!(state.any_modal_open());
     }
 
     #[test]
