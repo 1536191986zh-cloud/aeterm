@@ -5,8 +5,20 @@ Native Windows 11 terminal featuring multi-workspace tab management and live CLI
 ## Language
 
 **Workspace**:
-A project-scoped container grouping one or more Tabs under a shared root directory.
+A project-scoped container bound to a root directory that holds zero or more Tabs along with an optional Workspace Profile and Launch Template.
 _Avoid_: Project, folder
+
+**Workspace Profile**:
+Project-scoped runtime defaults attached to a Workspace—such as default shell, environment variables, and an optional startup command—inherited by every new Tab in that Workspace.
+_Avoid_: Global config, shell profile
+
+**Launch Template**:
+A reusable list of predefined Tab specifications attached to a Workspace for spinning up a multi-terminal working set in one action.
+_Avoid_: Snapshot, session restore
+
+**Dormant Workspace**:
+A Workspace with zero running Tabs and no live shell processes whose directory, Workspace Profile, and Launch Template remain preserved until started.
+_Avoid_: Closed workspace, deleted workspace
 
 **Tab**:
 A switchable unit inside a Workspace that hosts a single Pane and displays a unified title across the sidebar, top bar, and tab switcher.
