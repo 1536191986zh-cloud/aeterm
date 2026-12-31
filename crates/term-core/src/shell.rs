@@ -106,8 +106,16 @@ fn discover_wsl_distros() -> Vec<ShellProfile> {
         .collect()
 }
 
-/// Discovers installed Windows 11 shells in preferred display order.
-pub fn discover_shells() -> Vec<ShellProfile> {
+/// Discovers installed WSL distributions via `wsl.exe -l -q`.
+/// May spawn an external process and take hundreds of milliseconds on Windows,
+/// so callers should run it off the UI thread unless a WSL shell is immediately required.
+pub fn discover_wsl_shells() -> Vec<ShellProfile> {
+    discover_wsl_distros()
+}
+
+/// Discovers fast local Windows shells (`pwsh`, `powershell`, `cmd`, `git-bash`)
+/// without spawning external subprocesses.
+pub fn discover_local_shells() -> Vec<ShellProfile> {
     let mut shells = Vec::new();
 
     if let Some(pwsh) = find_in_path("pwsh.exe").or_else(|| {
@@ -155,6 +163,12 @@ pub fn discover_shells() -> Vec<ShellProfile> {
         });
     }
 
+    shells
+}
+
+/// Discovers installed Windows 11 shells in preferred display order.
+pub fn discover_shells() -> Vec<ShellProfile> {
+    let mut shells = discover_local_shells();
     shells.extend(discover_wsl_distros());
     shells
 }

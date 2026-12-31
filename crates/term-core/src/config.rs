@@ -192,6 +192,16 @@ impl Default for ThemeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedThemePalette {
+    pub background: [u8; 3],
+    pub foreground: [u8; 3],
+    pub cursor: [u8; 3],
+    pub selection_bg: [u8; 3],
+    pub ansi: [[u8; 3]; 16],
+    pub is_light: bool,
+}
+
 impl ThemeConfig {
     /// Linear / Raycast / Cursor inspired cool obsidian theme with crisp semantic contrast.
     pub fn obsidian() -> Self {
@@ -381,6 +391,27 @@ impl ThemeConfig {
             .get(index)
             .and_then(|s| parse_hex_rgb(s))
             .unwrap_or([0xD4, 0xD4, 0xD4])
+    }
+
+    /// Precomputes all RGB values once per theme change so hot render paths avoid hex parsing.
+    pub fn resolved_palette(&self) -> ResolvedThemePalette {
+        let background = self.background_rgb();
+        let lum = (0.299 * background[0] as f32
+            + 0.587 * background[1] as f32
+            + 0.114 * background[2] as f32)
+            / 255.0;
+        let mut ansi = [[0xD4, 0xD4, 0xD4]; 16];
+        for (i, slot) in ansi.iter_mut().enumerate() {
+            *slot = self.ansi_rgb(i);
+        }
+        ResolvedThemePalette {
+            background,
+            foreground: self.foreground_rgb(),
+            cursor: self.cursor_rgb(),
+            selection_bg: self.selection_bg_rgb(),
+            ansi,
+            is_light: lum > 0.5,
+        }
     }
 }
 

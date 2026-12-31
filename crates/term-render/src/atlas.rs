@@ -40,16 +40,30 @@ struct ResolvedFonts {
     cjk_font: Option<String>,
 }
 
+pub struct AtlasDirtyUpload<'a> {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub data: &'a [u8],
+    pub bytes_per_row: u32,
+}
+
+const ASCII_CACHE_LEN: usize = 128 * 4;
+
 pub struct GlyphAtlas {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    scratch_buffer: Buffer,
     font_config: FontConfig,
     resolved: ResolvedFonts,
     scale_factor: f32,
     metrics: CellMetrics,
+    ascii_cache: [Option<Option<GlyphEntry>>; ASCII_CACHE_LEN],
     cache: HashMap<GlyphKey, Option<GlyphEntry>>,
     pixels: Vec<u8>,
-    dirty: bool,
+    dirty_rect: Option<[u32; 4]>,
+    epoch: u64,
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
@@ -63,17 +77,25 @@ impl GlyphAtlas {
         let scale_factor = scale_factor.max(0.5);
         let resolved = resolve_fonts(&mut font_system, &font_config);
         let metrics = compute_cell_metrics(&mut font_system, &font_config, &resolved, scale_factor);
+        let mut scratch_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(metrics.font_size_px, metrics.height),
+        );
+        scratch_buffer.set_size(Some(metrics.width * 4.0), Some(metrics.height * 2.0));
 
         Self {
             font_system,
             swash_cache,
+            scratch_buffer,
             font_config,
             resolved,
             scale_factor,
             metrics,
+            ascii_cache: [None; ASCII_CACHE_LEN],
             cache: HashMap::new(),
             pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize],
-            dirty: true,
+            dirty_rect: None,
+            epoch: 1,
             cursor_x: 1,
             cursor_y: 1,
             row_height: 0,
@@ -82,6 +104,10 @@ impl GlyphAtlas {
 
     pub fn metrics(&self) -> CellMetrics {
         self.metrics
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn resolved_primary_font(&self) -> Option<&str> {
@@ -123,28 +149,49 @@ impl GlyphAtlas {
             &self.resolved,
             scale_factor,
         );
+        self.scratch_buffer
+            .set_metrics(Metrics::new(self.metrics.font_size_px, self.metrics.height));
+        self.scratch_buffer.set_size(
+            Some(self.metrics.width * 4.0),
+            Some(self.metrics.height * 2.0),
+        );
         self.clear();
         true
     }
 
     pub fn clear(&mut self) {
+        self.ascii_cache.fill(None);
         self.cache.clear();
         self.pixels.fill(0);
         self.cursor_x = 1;
         self.cursor_y = 1;
         self.row_height = 0;
-        self.dirty = true;
+        self.dirty_rect = Some([0, 0, ATLAS_SIZE, ATLAS_SIZE]);
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
-    pub fn take_dirty_pixels(&mut self) -> Option<&[u8]> {
-        if self.dirty {
-            self.dirty = false;
-            Some(&self.pixels)
-        } else {
-            None
+    pub fn take_dirty_upload(&mut self) -> Option<AtlasDirtyUpload<'_>> {
+        let [min_x, min_y, max_x, max_y] = self.dirty_rect.take()?;
+        let x = min_x.min(ATLAS_SIZE);
+        let y = min_y.min(ATLAS_SIZE);
+        let width = max_x.min(ATLAS_SIZE).saturating_sub(x);
+        let height = max_y.min(ATLAS_SIZE).saturating_sub(y);
+        if width == 0 || height == 0 {
+            return None;
         }
+        let start = ((y * ATLAS_SIZE + x) * 4) as usize;
+        let end = start + (((height - 1) * ATLAS_SIZE + width) * 4) as usize;
+        Some(AtlasDirtyUpload {
+            x,
+            y,
+            width,
+            height,
+            data: &self.pixels[start..end],
+            bytes_per_row: ATLAS_SIZE * 4,
+        })
     }
 
+    #[inline]
     pub fn get_or_rasterize(
         &mut self,
         ch: char,
@@ -154,6 +201,15 @@ impl GlyphAtlas {
     ) -> Option<GlyphEntry> {
         if ch.is_control() || ch == ' ' {
             return None;
+        }
+        if !wide && (ch as u32) < 128 {
+            let slot = (ch as usize) * 4 + (bold as usize) * 2 + (italic as usize);
+            if let Some(entry) = self.ascii_cache[slot] {
+                return entry;
+            }
+            let entry = self.rasterize(ch, bold, italic, false);
+            self.ascii_cache[slot] = Some(entry);
+            return entry;
         }
         let key = GlyphKey {
             ch,
@@ -171,12 +227,16 @@ impl GlyphAtlas {
         entry
     }
 
-    fn rasterize(&mut self, ch: char, bold: bool, italic: bool, wide: bool) -> Option<GlyphEntry> {
-        let font_px = self.metrics.font_size_px;
-        let line_px = self.metrics.height;
-        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_px, line_px));
-        buffer.set_size(Some(self.metrics.width * 4.0), Some(line_px * 2.0));
+    fn mark_dirty_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let max_x = (x + w).min(ATLAS_SIZE);
+        let max_y = (y + h).min(ATLAS_SIZE);
+        self.dirty_rect = match self.dirty_rect {
+            Some([ax, ay, bx, by]) => Some([ax.min(x), ay.min(y), bx.max(max_x), by.max(max_y)]),
+            None => Some([x, y, max_x, max_y]),
+        };
+    }
 
+    fn rasterize(&mut self, ch: char, bold: bool, italic: bool, wide: bool) -> Option<GlyphEntry> {
         let weight = if bold { Weight::BOLD } else { Weight::NORMAL };
         let style = if italic { Style::Italic } else { Style::Normal };
         let family = if is_pua_nerd_font(ch) {
@@ -204,10 +264,12 @@ impl GlyphAtlas {
         let attrs = Attrs::new().family(family).weight(weight).style(style);
         let mut text_buf = [0u8; 4];
         let text = ch.encode_utf8(&mut text_buf);
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.font_system, false);
+        self.scratch_buffer
+            .set_text(text, &attrs, Shaping::Advanced, None);
+        self.scratch_buffer
+            .shape_until_scroll(&mut self.font_system, false);
 
-        let run = buffer.layout_runs().next()?;
+        let run = self.scratch_buffer.layout_runs().next()?;
         let glyph = run.glyphs.first()?;
         let physical = glyph.physical((0.0, 0.0), 1.0);
         let image = self
@@ -275,7 +337,7 @@ impl GlyphAtlas {
                 }
             }
         }
-        self.dirty = true;
+        self.mark_dirty_rect(ax, ay, gw, gh);
 
         let inv = 1.0 / ATLAS_SIZE as f32;
         let uv_min = [ax as f32 * inv, ay as f32 * inv];
@@ -659,5 +721,31 @@ mod tests {
             atlas.get_or_rasterize('中', false, false, true).is_some(),
             "Expected CJK '中' to rasterize"
         );
+    }
+
+    #[test]
+    fn dirty_rect_upload_is_tight_and_clear_bumps_epoch() {
+        let mut atlas = GlyphAtlas::new(FontConfig::default(), 1.0);
+        assert!(atlas.take_dirty_upload().is_none());
+        let epoch0 = atlas.epoch();
+
+        assert!(atlas.get_or_rasterize('A', false, false, false).is_some());
+        let upload = atlas.take_dirty_upload().expect("dirty rect after glyph");
+        assert!(upload.width > 0 && upload.width <= 32);
+        assert!(upload.height > 0 && upload.height <= 48);
+        assert_eq!(upload.bytes_per_row, ATLAS_SIZE * 4);
+        assert!(
+            upload.data.len() < (ATLAS_SIZE * ATLAS_SIZE * 4) as usize / 2,
+            "single glyph dirty upload should be much smaller than full atlas, got {} bytes",
+            upload.data.len()
+        );
+        // Second lookup is cached (ASCII fast path) and produces no dirty upload.
+        assert!(atlas.get_or_rasterize('A', false, false, false).is_some());
+        assert!(atlas.take_dirty_upload().is_none());
+
+        atlas.clear();
+        assert!(atlas.epoch() > epoch0);
+        let full = atlas.take_dirty_upload().expect("full dirty after clear");
+        assert_eq!((full.x, full.y, full.width, full.height), (0, 0, ATLAS_SIZE, ATLAS_SIZE));
     }
 }

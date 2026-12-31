@@ -1,3 +1,4 @@
+use crate::bg_tasks::{AgentBgWorker, AgentMetadataUpdate, AgentPaneSyncEntry, SnapshotWriter};
 use crate::i18n;
 use crate::ime::{ImeOwner, TerminalImeState};
 use crate::ui::{
@@ -9,14 +10,15 @@ use aeterm_agent_watch::{AgentState, PaneActivityAnalyzer};
 use aeterm_core::snapshot::SingleWorkspaceSnapshot;
 use aeterm_core::{
     agy_hook_status, agy_hooks_json_path, codex_hook_status, codex_hooks_json_path,
-    default_hook_events_dir, default_shell, discover_shells, encode_alternate_scroll, encode_key,
-    encode_mouse_event, encode_paste, infer_workspace_name, install_agy_hook, install_codex_hook, load_snapshot,
-    normalize_dir_key, poll_hook_events, sanitize_dir_path, save_snapshot, uninstall_agy_hook,
-    uninstall_codex_hook, AgentMetadataStore, AppConfig, ConfigManager, CursorShapeSnapshot,
-    CursorStyleConfig, HookInstallStatus, HoveredLink, KeyInput, LanguageConfig, LinkTarget,
-    LocalConPtyProvider, Modifiers, PaneId, PaneSnapshot, Rect, SearchMatch, SessionConfig,
-    SessionEvent, SessionEventCallback, SessionId, SessionProvider, ShellKind, ShellProfile, Tab,
-    TabId, TabSnapshot, TerminalSession, ThemeConfig, UiLocale, Workspace, WorkspaceSnapshot,
+    default_hook_events_dir, default_shell, discover_local_shells, discover_wsl_shells,
+    encode_alternate_scroll, encode_key, encode_mouse_event, encode_paste, infer_workspace_name,
+    install_agy_hook, install_codex_hook, load_snapshot, normalize_dir_key, sanitize_dir_path,
+    save_snapshot, uninstall_agy_hook, uninstall_codex_hook, AgyHookEvent, AppConfig,
+    ConfigManager, CursorShapeSnapshot, CursorStyleConfig, HookInstallStatus, HoveredLink,
+    KeyInput, LanguageConfig, LinkTarget, LocalConPtyProvider, Modifiers, PaneId, PaneSnapshot,
+    Rect, RenderSnapshot, ResolvedThemePalette, SearchMatch, SessionConfig, SessionEvent,
+    SessionEventCallback, SessionId, SessionProvider, ShellKind, ShellProfile, Tab, TabId,
+    TabSnapshot, TerminalSession, ThemeConfig, UiLocale, Workspace, WorkspaceSnapshot,
     AETERM_HOOK_DIR_ENV, AETERM_PANE_ID_ENV,
 };
 use aeterm_render::{PaneRenderInput, TerminalRenderer};
@@ -28,8 +30,10 @@ use arboard::Clipboard;
 use egui_wgpu::wgpu::TextureFormat;
 use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use egui_winit::State as EguiWinitState;
-use std::collections::{HashMap, HashSet};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -47,9 +51,9 @@ const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(420);
 const MULTI_CLICK_DIST: f32 = 6.0;
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
-const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const RUNNING_PULSE_INTERVAL: Duration = Duration::from_millis(120);
 const SCROLLBAR_ACTIVE_WINDOW: Duration = Duration::from_millis(900);
+const SNAPSHOT_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default)]
 pub struct LaunchOptions {
@@ -63,9 +67,12 @@ pub struct LaunchOptions {
 
 #[derive(Debug)]
 pub enum AppEvent {
-    PtyOutput(SessionId, Vec<u8>),
+    PtyBatchReady,
     PtyExited(SessionId, Option<i32>),
     PtyWakeup,
+    HookEvents(Vec<AgyHookEvent>),
+    AgentMetadataUpdates(Vec<AgentMetadataUpdate>),
+    WslShellsDiscovered(Vec<ShellProfile>),
     ConfigReloaded(Box<AppConfig>),
     FolderPicked(Option<PathBuf>),
 }
@@ -76,14 +83,20 @@ struct PaneRuntime {
     shell_name: String,
     shell_kind: ShellKind,
     terminal: Arc<TerminalSession>,
-    activity: PaneActivityAnalyzer,
+    activity: Arc<Mutex<PaneActivityAnalyzer>>,
+    output_dirty: Arc<AtomicBool>,
     unread_attention: bool,
     last_state: AgentState,
+    last_agent_active: bool,
+    last_raw_osc_title: String,
     last_cols: usize,
     last_rows: usize,
     last_history_size: usize,
     last_display_offset: usize,
     exited: bool,
+    cached_snapshot: RenderSnapshot,
+    cached_snapshot_gen: u64,
+    cached_snapshot_theme_ver: u64,
 }
 
 struct GpuState {
@@ -166,14 +179,21 @@ pub struct AetermApp {
     base_font_size: f32,
     search_matches: Vec<SearchMatch>,
     search_active_idx: Option<usize>,
+    search_version: u64,
     cursor_blink_visible: bool,
     next_cursor_toggle: Instant,
+    next_running_pulse: Option<Instant>,
     egui_wants_pointer: bool,
     hovered_link: Option<HoveredLink>,
     initialized_viewport_once: bool,
     hook_events_dir: PathBuf,
-    last_activity_poll: Instant,
-    agent_metadata: AgentMetadataStore,
+    pty_wakeup_pending: Arc<AtomicBool>,
+    resolved_palette: ResolvedThemePalette,
+    theme_version: u64,
+    agent_bg_worker: AgentBgWorker,
+    last_synced_agents: Vec<AgentPaneSyncEntry>,
+    snapshot_writer: SnapshotWriter,
+    snapshot_dirty_since: Option<Instant>,
     agy_hook_status: HookInstallStatus,
     codex_hook_status: HookInstallStatus,
 }
@@ -197,8 +217,38 @@ impl AetermApp {
         config_manager.start_watching(Arc::new(move |cfg| {
             let _ = reload_proxy.send_event(AppEvent::ConfigReloaded(Box::new(cfg)));
         }));
-        let shells = discover_shells();
+        let mut shells = discover_local_shells();
+        let needs_sync_wsl = config
+            .general
+            .default_shell
+            .as_deref()
+            .is_some_and(|s| s.starts_with("wsl-"))
+            || (!opts.smoke_test
+                && !opts.demo_sample
+                && config.general.restore_snapshot
+                && load_snapshot(&config_manager.snapshot_path()).is_some_and(|snap| {
+                    snap.workspaces.iter().any(|ws| {
+                        ws.tabs
+                            .iter()
+                            .any(|t| t.pane.shell_id.starts_with("wsl-"))
+                    })
+                }));
+        if needs_sync_wsl {
+            shells.extend(discover_wsl_shells());
+        } else if !opts.smoke_test {
+            let wsl_proxy = proxy.clone();
+            std::thread::Builder::new()
+                .name("aeterm-wsl-discover".into())
+                .spawn(move || {
+                    let wsls = discover_wsl_shells();
+                    if !wsls.is_empty() {
+                        let _ = wsl_proxy.send_event(AppEvent::WslShellsDiscovered(wsls));
+                    }
+                })
+                .ok();
+        }
         let base_font_size = config.font.size;
+        let resolved_palette = config.appearance.theme.resolved_palette();
         let mut ui_state = UiState::default();
         if let Some(overlay) = &opts.demo_overlay {
             match overlay.as_str() {
@@ -229,6 +279,18 @@ impl AetermApp {
         }
 
         let hook_events_dir = default_hook_events_dir();
+        let hook_proxy = proxy.clone();
+        let meta_proxy = proxy.clone();
+        let agent_bg_worker = AgentBgWorker::spawn(
+            hook_events_dir.clone(),
+            move |events| {
+                let _ = hook_proxy.send_event(AppEvent::HookEvents(events));
+            },
+            move |updates| {
+                let _ = meta_proxy.send_event(AppEvent::AgentMetadataUpdates(updates));
+            },
+        );
+        let snapshot_writer = SnapshotWriter::spawn(config_manager.snapshot_path());
         let current_exe = std::env::current_exe().ok();
         let agy_hook_status = match (agy_hooks_json_path(), current_exe.as_deref()) {
             (Some(p), Some(exe)) => agy_hook_status(&p, exe),
@@ -272,14 +334,21 @@ impl AetermApp {
             base_font_size,
             search_matches: Vec::new(),
             search_active_idx: None,
+            search_version: 1,
             cursor_blink_visible: true,
             next_cursor_toggle: Instant::now() + CURSOR_BLINK_INTERVAL,
+            next_running_pulse: None,
             egui_wants_pointer: false,
             hovered_link: None,
             initialized_viewport_once: false,
             hook_events_dir,
-            last_activity_poll: Instant::now(),
-            agent_metadata: AgentMetadataStore::new(),
+            pty_wakeup_pending: Arc::new(AtomicBool::new(false)),
+            resolved_palette,
+            theme_version: 1,
+            agent_bg_worker,
+            last_synced_agents: Vec::new(),
+            snapshot_writer,
+            snapshot_dirty_since: None,
             agy_hook_status,
             codex_hook_status,
         }
@@ -329,21 +398,23 @@ impl AetermApp {
         if self.opts.demo_sample {
             if let Some(rt) = self.panes.get_mut(&pane_id) {
                 inject_demo_sample(&rt.terminal);
-                rt.activity.set_demo_state(
+                rt.activity.lock().set_demo_state(
                     Some("agy"),
                     Some("左侧工具区交互优化"),
                     AgentState::Running,
                 );
                 rt.last_state = AgentState::Running;
+                rt.last_agent_active = true;
             }
             let done_pane = self.spawn_pane(shell.clone(), cwd.clone(), &[], 120, 32);
             if let Some(rt) = self.panes.get_mut(&done_pane) {
-                rt.activity.set_demo_state(
+                rt.activity.lock().set_demo_state(
                     Some("Codex"),
                     Some("Auth middleware refactor"),
                     AgentState::Completed,
                 );
                 rt.last_state = AgentState::Completed;
+                rt.last_agent_active = true;
                 rt.unread_attention = true;
             }
             let idle_pane = self.spawn_pane(shell.clone(), cwd.clone(), &[], 120, 32);
@@ -356,17 +427,19 @@ impl AetermApp {
             let ws2_dir = PathBuf::from(r"C:\Projects\api-server");
             let ws2_wait_pane = self.spawn_pane(shell.clone(), ws2_dir.clone(), &[], 120, 32);
             if let Some(rt) = self.panes.get_mut(&ws2_wait_pane) {
-                rt.activity.set_demo_state(
+                rt.activity.lock().set_demo_state(
                     Some("agy"),
                     Some("重构登录鉴权中间件"),
                     AgentState::WaitingApproval,
                 );
                 rt.last_state = AgentState::WaitingApproval;
+                rt.last_agent_active = true;
                 rt.unread_attention = true;
             }
             let ws2_cmd_pane = self.spawn_pane(shell.clone(), ws2_dir.clone(), &[], 120, 32);
             if let Some(rt) = self.panes.get_mut(&ws2_cmd_pane) {
                 rt.activity
+                    .lock()
                     .set_demo_state(None, Some("cargo test"), AgentState::Idle);
             }
             let mut ws2 =
@@ -461,6 +534,9 @@ impl AetermApp {
             terminal.inject_preview_lines(preview_lines);
         }
 
+        let activity = Arc::new(Mutex::new(PaneActivityAnalyzer::new()));
+        let output_dirty = Arc::new(AtomicBool::new(false));
+
         if !self.opts.demo_sample {
             let mut cfg = SessionConfig::new(&shell.program, cols as u16, rows as u16);
             cfg.args = shell.args.clone();
@@ -473,9 +549,21 @@ impl AetermApp {
             ));
 
             let ev_proxy = self.proxy.clone();
+            let term_for_reader = Arc::clone(&terminal);
+            let act_for_reader = Arc::clone(&activity);
+            let pane_dirty = Arc::clone(&output_dirty);
+            let global_wakeup = Arc::clone(&self.pty_wakeup_pending);
             let cb: SessionEventCallback = Arc::new(move |sid, event| match event {
                 SessionEvent::Output(data) => {
-                    let _ = ev_proxy.send_event(AppEvent::PtyOutput(sid, data));
+                    // Parse VTE and scan bounded activity tail off the UI thread,
+                    // then coalesce wakeups into a single lightweight event.
+                    term_for_reader.advance(&data);
+                    let oscs = term_for_reader.drain_osc_payloads();
+                    act_for_reader.lock().on_pty_output(&data, &oscs);
+                    pane_dirty.store(true, Ordering::Release);
+                    if !global_wakeup.swap(true, Ordering::AcqRel) {
+                        let _ = ev_proxy.send_event(AppEvent::PtyBatchReady);
+                    }
                 }
                 SessionEvent::Exited(code) => {
                     let _ = ev_proxy.send_event(AppEvent::PtyExited(sid, code));
@@ -494,6 +582,7 @@ impl AetermApp {
             }
         }
 
+        let initial_title = shell.name.clone();
         self.session_to_pane.insert(session_id, pane_id);
         self.panes.insert(
             pane_id,
@@ -503,21 +592,27 @@ impl AetermApp {
                 shell_name: shell.name,
                 shell_kind: shell.kind,
                 terminal,
-                activity: PaneActivityAnalyzer::new(),
+                activity,
+                output_dirty,
                 unread_attention: false,
                 last_state: AgentState::Idle,
+                last_agent_active: false,
+                last_raw_osc_title: initial_title,
                 last_cols: cols,
                 last_rows: rows,
                 last_history_size: 0,
                 last_display_offset: 0,
                 exited: false,
+                cached_snapshot: RenderSnapshot::default(),
+                cached_snapshot_gen: 0,
+                cached_snapshot_theme_ver: 0,
             },
         );
         pane_id
     }
 
-    fn save_current_snapshot(&self) {
-        let snap = WorkspaceSnapshot {
+    fn build_snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
             version: 2,
             active_workspace: self.active_workspace,
             workspaces: self
@@ -534,7 +629,7 @@ impl AetermApp {
                         .iter()
                         .map(|tab| {
                             let (saved_title, pane) = if let Some(rt) = self.panes.get(&tab.pane_id) {
-                                let title = if rt.activity.is_agent_active() {
+                                let title = if rt.activity.lock().is_agent_active() {
                                     rt.shell_name.clone()
                                 } else {
                                     tab.title.clone()
@@ -571,7 +666,22 @@ impl AetermApp {
                         .collect(),
                 })
                 .collect(),
-        };
+        }
+    }
+
+    fn save_current_snapshot(&mut self) {
+        self.snapshot_dirty_since = Some(Instant::now());
+    }
+
+    fn dispatch_snapshot_async(&mut self) {
+        self.snapshot_dirty_since = None;
+        let snap = self.build_snapshot();
+        self.snapshot_writer.write_async(snap);
+    }
+
+    fn flush_snapshot_sync(&mut self) {
+        self.snapshot_dirty_since = None;
+        let snap = self.build_snapshot();
         if let Err(err) = save_snapshot(&self.config_manager.snapshot_path(), &snap) {
             warn!(%err, "Failed to save workspace snapshot");
         }
@@ -645,10 +755,10 @@ impl AetermApp {
         }
     }
 
-    fn update_pane_attention(&mut self, pid: PaneId) {
+    fn update_pane_attention(&mut self, pid: PaneId) -> bool {
         let active_pane = self.active_pane_id();
         if let Some(rt) = self.panes.get_mut(&pid) {
-            let new_state = rt.activity.state();
+            let new_state = rt.activity.lock().state();
             if new_state != rt.last_state {
                 let needs_attention = matches!(
                     new_state,
@@ -658,27 +768,51 @@ impl AetermApp {
                     rt.unread_attention = true;
                 }
                 rt.last_state = new_state;
+                return true;
             }
         }
+        false
     }
 
-    fn poll_agent_activity(&mut self) {
+    fn sync_agent_bg_worker(&mut self) {
         if self.opts.demo_sample {
             return;
         }
-        let now = Instant::now();
-        if now.duration_since(self.last_activity_poll) < ACTIVITY_POLL_INTERVAL {
-            return;
+        let mut entries = Vec::new();
+        for (&pid, rt) in &self.panes {
+            let act = rt.activity.lock();
+            if !act.is_agent_active() {
+                continue;
+            }
+            let Some(agent_id) = act.agent_id() else {
+                continue;
+            };
+            entries.push(AgentPaneSyncEntry {
+                pane_id: pid,
+                agent_id: agent_id.to_string(),
+                session_id: act.session_id().map(ToOwned::to_owned),
+                cwd: rt.terminal.cwd(),
+                started_at: act.agent_started_at(),
+            });
         }
-        self.last_activity_poll = now;
+        entries.sort_by_key(|e| e.pane_id.0);
+        if entries != self.last_synced_agents {
+            self.last_synced_agents = entries.clone();
+            self.agent_bg_worker.sync_panes(entries);
+        }
+    }
 
+    fn apply_hook_events(&mut self, events: Vec<AgyHookEvent>) -> bool {
+        if events.is_empty() || self.opts.demo_sample {
+            return false;
+        }
         let active_pane = self.active_pane_id();
-        let events = poll_hook_events(&self.hook_events_dir);
+        let mut changed = false;
         for ev in events {
             let target = self.match_hook_event_pane(&ev, active_pane);
             if let Some(pid) = target {
                 if let Some(rt) = self.panes.get_mut(&pid) {
-                    rt.activity.on_hook_event(
+                    rt.activity.lock().on_hook_event(
                         &ev.agent,
                         &ev.hook_event_name,
                         ev.conversation_id.as_deref(),
@@ -686,84 +820,46 @@ impl AetermApp {
                         ev.termination_reason.as_deref(),
                         ev.fully_idle,
                     );
+                    rt.last_agent_active = true;
                 }
                 self.update_pane_attention(pid);
+                changed = true;
             }
         }
-
-        // Safe zero-hook fallback discovery: only bind when strictly 1 unbound active pane
-        // of that agent exists in the same normalized CWD (never guess across multi-tab CWDs).
-        type UnboundPaneEntry = (PaneId, PathBuf, std::time::SystemTime);
-        let mut unbound_groups: HashMap<(String, String), Vec<UnboundPaneEntry>> = HashMap::new();
-        let mut claimed_by_agent: HashMap<String, HashSet<String>> = HashMap::new();
-        for (&pid, rt) in &self.panes {
-            if !rt.activity.is_agent_active() {
-                continue;
-            }
-            let Some(agent_id) = rt.activity.agent_id() else {
-                continue;
-            };
-            if let Some(sid) = rt.activity.session_id() {
-                claimed_by_agent
-                    .entry(agent_id.to_string())
-                    .or_default()
-                    .insert(sid.to_string());
-            } else if let Some(started_at) = rt.activity.agent_started_at() {
-                let cwd = rt.terminal.cwd();
-                let key = (agent_id.to_string(), normalize_dir_key(&cwd.to_string_lossy()));
-                unbound_groups
-                    .entry(key)
-                    .or_default()
-                    .push((pid, cwd, started_at));
-            }
+        if changed {
+            self.sync_agent_bg_worker();
         }
+        changed
+    }
 
-        for ((agent_id, _cwd_key), group) in unbound_groups {
-            if group.len() != 1 {
-                continue;
-            }
-            let (pid, cwd, started_at) = &group[0];
-            let claimed_owned = claimed_by_agent.get(&agent_id);
-            let claimed_refs: HashSet<&str> = claimed_owned
-                .map(|s| s.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            let discovered = match agent_id.as_str() {
-                "agy" => self
-                    .agent_metadata
-                    .discover_agy_session_for_cwd(cwd, *started_at, &claimed_refs),
-                "codex" => self
-                    .agent_metadata
-                    .discover_codex_session_for_cwd(cwd, *started_at, &claimed_refs),
-                _ => None,
-            };
-            if let Some(sid) = discovered {
-                if let Some(rt) = self.panes.get_mut(pid) {
-                    rt.activity.bind_session_id(sid);
+    fn apply_metadata_updates(&mut self, updates: Vec<AgentMetadataUpdate>) -> bool {
+        if updates.is_empty() || self.opts.demo_sample {
+            return false;
+        }
+        let mut changed = false;
+        let mut need_sync = false;
+        for upd in updates {
+            if let Some(rt) = self.panes.get_mut(&upd.pane_id) {
+                let mut act = rt.activity.lock();
+                if let Some(sid) = upd.discovered_session_id {
+                    if act.session_id() != Some(sid.as_str()) {
+                        act.bind_session_id(sid);
+                        need_sync = true;
+                        changed = true;
+                    }
                 }
-            }
-        }
-
-        // Live-sync authoritative Agent Session Titles for all bound active agent panes.
-        let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
-        for pid in pane_ids {
-            let bind_info = self.panes.get(&pid).and_then(|rt| {
-                let agent_id = rt.activity.agent_id()?;
-                let sid = rt.activity.session_id()?;
-                Some((agent_id.to_string(), sid.to_string()))
-            });
-            if let Some((agent_id, sid)) = bind_info {
-                let resolved = self.agent_metadata.resolve_session_title(&agent_id, &sid);
-                if let Some(title) = resolved {
-                    if let Some(rt) = self.panes.get_mut(&pid) {
-                        rt.activity.set_session_title(Some(title));
+                if let Some(title) = upd.session_title {
+                    if act.session_title() != Some(title.as_str()) {
+                        act.set_session_title(Some(title));
+                        changed = true;
                     }
                 }
             }
-            if let Some(rt) = self.panes.get_mut(&pid) {
-                rt.activity.tick(now);
-            }
-            self.update_pane_attention(pid);
         }
+        if need_sync {
+            self.sync_agent_bg_worker();
+        }
+        changed
     }
 
     fn match_hook_event_pane(
@@ -782,8 +878,9 @@ impl AetermApp {
 
         if let Some(ref cid) = ev.conversation_id {
             if let Some((&pid, _)) = self.panes.iter().find(|(_, rt)| {
-                rt.activity.agent_id() == Some(ev.agent.as_str())
-                    && rt.activity.session_id() == Some(cid.as_str())
+                let act = rt.activity.lock();
+                act.agent_id() == Some(ev.agent.as_str())
+                    && act.session_id() == Some(cid.as_str())
             }) {
                 return Some(pid);
             }
@@ -793,10 +890,11 @@ impl AetermApp {
         if let Some(ref target_cwd) = ev_cwd {
             if let Some(prompt) = ev.last_user_input.as_deref() {
                 if let Some((&pid, _)) = self.panes.iter().find(|(_, rt)| {
-                    rt.activity.is_agent_active()
-                        && rt.activity.agent_id() == Some(ev.agent.as_str())
+                    let act = rt.activity.lock();
+                    act.is_agent_active()
+                        && act.agent_id() == Some(ev.agent.as_str())
                         && normalize_dir_key(&rt.terminal.cwd().to_string_lossy()) == *target_cwd
-                        && rt.activity.matches_recent_prompt(prompt)
+                        && act.matches_recent_prompt(prompt)
                 }) {
                     return Some(pid);
                 }
@@ -804,8 +902,9 @@ impl AetermApp {
 
             if let Some(apid) = active_pane {
                 if let Some(rt) = self.panes.get(&apid) {
-                    if rt.activity.is_agent_active()
-                        && rt.activity.agent_id() == Some(ev.agent.as_str())
+                    let act = rt.activity.lock();
+                    if act.is_agent_active()
+                        && act.agent_id() == Some(ev.agent.as_str())
                         && normalize_dir_key(&rt.terminal.cwd().to_string_lossy()) == *target_cwd
                     {
                         return Some(apid);
@@ -818,8 +917,9 @@ impl AetermApp {
                 .panes
                 .iter()
                 .filter(|(_, rt)| {
-                    rt.activity.is_agent_active()
-                        && rt.activity.agent_id() == Some(ev.agent.as_str())
+                    let act = rt.activity.lock();
+                    act.is_agent_active()
+                        && act.agent_id() == Some(ev.agent.as_str())
                         && normalize_dir_key(&rt.terminal.cwd().to_string_lossy()) == *target_cwd
                 })
                 .map(|(&pid, _)| pid)
@@ -1146,6 +1246,7 @@ impl AetermApp {
         if let Some(rt) = self.panes.remove(&pane_id) {
             self.session_to_pane.remove(&rt.session_id);
             let _ = self.pty.kill(rt.session_id);
+            self.sync_agent_bg_worker();
         }
     }
 
@@ -1168,6 +1269,7 @@ impl AetermApp {
             self.search_matches.clear();
             self.search_active_idx = None;
         }
+        self.search_version = self.search_version.wrapping_add(1);
         self.ui_state.find_match_count = self.search_matches.len();
         self.ui_state.find_active_idx = self.search_active_idx;
     }
@@ -1183,6 +1285,7 @@ impl AetermApp {
             None => 0,
         };
         self.search_active_idx = Some(next);
+        self.search_version = self.search_version.wrapping_add(1);
         self.ui_state.find_active_idx = Some(next);
         if let Some(pid) = self.active_pane_id() {
             if let Some(rt) = self.panes.get(&pid) {
@@ -1193,6 +1296,8 @@ impl AetermApp {
 
     fn apply_theme_by_name(&mut self, name: &str) {
         if let Some(preset) = ThemeConfig::by_name(name) {
+            self.resolved_palette = preset.resolved_palette();
+            self.theme_version = self.theme_version.wrapping_add(1);
             self.config.appearance.theme = preset.clone();
             if let Some(gpu) = &self.gpu {
                 apply_egui_theme(&gpu.egui_ctx, &preset);
@@ -1385,7 +1490,7 @@ impl AetermApp {
                             let is_agent = self
                                 .panes
                                 .get(&tab.pane_id)
-                                .is_some_and(|rt| rt.activity.is_agent_active());
+                                .is_some_and(|rt| rt.activity.lock().is_agent_active());
                             if !is_agent {
                                 tab.custom_title = title;
                                 self.save_current_snapshot();
@@ -1584,6 +1689,7 @@ impl AetermApp {
                     self.ui_state.show_find = false;
                     self.search_matches.clear();
                     self.search_active_idx = None;
+                    self.search_version = self.search_version.wrapping_add(1);
                 }
                 UiAction::OpenPalette => {
                     self.ui_state.show_palette = true;
@@ -1671,7 +1777,7 @@ impl AetermApp {
                     }
                 }
                 UiAction::WindowClose => {
-                    self.save_current_snapshot();
+                    self.flush_snapshot_sync();
                     event_loop.exit();
                 }
             }
@@ -1866,8 +1972,9 @@ impl AetermApp {
         };
         let bytes = encode_paste(&text, rt.terminal.mode());
         let _ = self.pty.write(rt.session_id, &bytes);
-        rt.activity.on_user_text(&text);
+        rt.activity.lock().on_user_text(&text);
         self.reset_cursor_blink();
+        self.sync_agent_bg_worker();
     }
 
     fn pane_cell_at(&self, pane_id: PaneId, px: f32, py: f32) -> Option<(usize, usize, Side)> {
@@ -1985,35 +2092,45 @@ impl AetermApp {
         let mut cancel_rename = false;
         for (ws_idx, ws) in self.workspaces.iter_mut().enumerate() {
             for (tab_idx, tab) in ws.tabs.iter_mut().enumerate() {
-                if let Some(rt) = self.panes.get(&tab.pane_id) {
-                    let is_agent = rt.activity.is_agent_active();
+                if let Some(rt) = self.panes.get_mut(&tab.pane_id) {
+                    let (is_agent, session_or_prompt, agent_label, suggested) = {
+                        let act = rt.activity.lock();
+                        let is_agent = act.is_agent_active();
+                        if is_agent {
+                            (
+                                true,
+                                act.session_title()
+                                    .or(act.prompt_fallback_title())
+                                    .map(ToOwned::to_owned),
+                                act.agent_label().map(ToOwned::to_owned),
+                                None,
+                            )
+                        } else {
+                            (false, None, None, act.suggested_title().map(ToOwned::to_owned))
+                        }
+                    };
                     if is_agent {
                         if renaming == Some((ws_idx, tab_idx)) {
                             cancel_rename = true;
                         }
-                        let live = rt.terminal.title();
-                        let next = rt
-                            .activity
-                            .session_title()
-                            .or(rt.activity.prompt_fallback_title())
-                            .map(ToOwned::to_owned)
-                            .or_else(|| meaningful_osc_title(&live))
-                            .or_else(|| rt.activity.agent_label().map(ToOwned::to_owned))
+                        let next = session_or_prompt
+                            .or_else(|| meaningful_osc_title(&rt.terminal.title()))
+                            .or(agent_label)
                             .unwrap_or_else(|| rt.shell_name.clone());
                         if !next.is_empty() && tab.title != next {
                             tab.title = next;
                         }
-                    } else if tab.custom_title.is_none() {
-                        let live = rt.terminal.title();
-                        let next = rt
-                            .activity
-                            .suggested_title()
-                            .map(ToOwned::to_owned)
-                            .or_else(|| meaningful_osc_title(&live))
-                            .unwrap_or_else(|| rt.shell_name.clone());
-                        if !next.is_empty() && tab.title != next {
-                            tab.title = next;
+                        rt.last_agent_active = true;
+                    } else {
+                        if tab.custom_title.is_none() {
+                            let next = suggested
+                                .or_else(|| meaningful_osc_title(&rt.terminal.title()))
+                                .unwrap_or_else(|| rt.shell_name.clone());
+                            if !next.is_empty() && tab.title != next {
+                                tab.title = next;
+                            }
                         }
+                        rt.last_agent_active = false;
                     }
                 }
             }
@@ -2034,7 +2151,7 @@ impl AetermApp {
                         let is_agent = self
                             .panes
                             .get(&tab.pane_id)
-                            .is_some_and(|rt| rt.activity.is_agent_active());
+                            .is_some_and(|rt| rt.activity.lock().is_agent_active());
                         let title = if is_agent {
                             tab.title.clone()
                         } else {
@@ -2068,15 +2185,22 @@ impl AetermApp {
                         let (shell_kind, agent_state, unread_attention, exited, subtitle) =
                             if let Some(rt) = self.panes.get(&tab.pane_id) {
                                 let shell_short = short_shell_label(rt.shell_kind);
-                                let state = rt.activity.state();
+                                let (state, agent_lbl_opt, active_cmd_opt) = {
+                                    let act = rt.activity.lock();
+                                    (
+                                        act.state(),
+                                        act.agent_label().map(ToOwned::to_owned),
+                                        act.active_command().map(ToOwned::to_owned),
+                                    )
+                                };
                                 let sub = if rt.exited {
                                     format!("{shell_short} · {}", tr.tab_exited)
                                 } else if is_agent {
-                                    let agent_lbl = rt.activity.agent_label().unwrap_or("agy");
+                                    let agent_lbl = agent_lbl_opt.as_deref().unwrap_or("agy");
                                     format!("{agent_lbl} · {}", agent_state_label(state, tr))
                                 } else {
                                     let dir_name = compact_dir_name(&rt.terminal.cwd());
-                                    if let Some(cmd) = rt.activity.active_command() {
+                                    if let Some(cmd) = active_cmd_opt {
                                         if cmd != base {
                                             format!("{shell_short} · {cmd}")
                                         } else {
@@ -2129,7 +2253,6 @@ impl AetermApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
-        self.poll_agent_activity();
         self.sync_tab_titles();
 
         let (surface_size, scale) = match &self.gpu {
@@ -2290,29 +2413,48 @@ impl AetermApp {
         }
         self.initialized_viewport_once = true;
 
-        let snapshots: Vec<(PaneId, Rect, aeterm_core::RenderSnapshot)> = pane_rects
-            .iter()
-            .filter_map(|(pid, rect)| {
-                let rt = self.panes.get_mut(pid)?;
-                let snap = rt.terminal.snapshot(&self.config.appearance.theme);
-                rt.last_history_size = snap.history_size;
-                rt.last_display_offset = snap.display_offset;
-                Some((*pid, *rect, snap))
-            })
-            .collect();
+        let scrollbar_active_now = self
+            .last_scroll_activity_at
+            .is_some_and(|t| t.elapsed() < SCROLLBAR_ACTIVE_WINDOW);
+        let mut prepared_meta: Vec<(PaneId, Rect, u64, CursorSnapshotRef)> =
+            Vec::with_capacity(pane_rects.len());
+        for (pid, rect) in &pane_rects {
+            if let Some(rt) = self.panes.get_mut(pid) {
+                let current_gen = rt.terminal.generation();
+                if rt.cached_snapshot_gen != current_gen
+                    || rt.cached_snapshot_theme_ver != self.theme_version
+                {
+                    rt.terminal
+                        .snapshot_into(&self.resolved_palette, &mut rt.cached_snapshot);
+                    rt.cached_snapshot_gen = current_gen;
+                    rt.cached_snapshot_theme_ver = self.theme_version;
+                    rt.last_history_size = rt.cached_snapshot.history_size;
+                    rt.last_display_offset = rt.cached_snapshot.display_offset;
+                }
+                prepared_meta.push((
+                    *pid,
+                    *rect,
+                    current_gen,
+                    CursorSnapshotRef {
+                        cursor: rt.cached_snapshot.cursor,
+                        rows: rt.cached_snapshot.rows,
+                    },
+                ));
+            }
+        }
 
         if ime_owner == ImeOwner::Terminal {
-            if let Some((_, rect, snap)) = snapshots
+            if let Some((_, rect, _, cref)) = prepared_meta
                 .iter()
-                .find(|(pid, _, _)| Some(*pid) == active_pane)
+                .find(|(pid, _, _, _)| Some(*pid) == active_pane)
             {
                 self.ime.sync_cursor_area(
                     &gpu.window,
                     *rect,
                     pad_x,
                     pad_y,
-                    snap.cursor,
-                    snap.rows,
+                    cref.cursor,
+                    cref.rows,
                     metrics,
                 );
             }
@@ -2324,13 +2466,15 @@ impl AetermApp {
             None
         };
 
-        let render_inputs: Vec<PaneRenderInput<'_>> = snapshots
+        let render_inputs: Vec<PaneRenderInput<'_>> = prepared_meta
             .iter()
-            .map(|(pid, rect, snap)| {
+            .filter_map(|(pid, rect, snap_gen, _)| {
+                let rt = self.panes.get(pid)?;
                 let is_focused = Some(*pid) == active_pane;
-                PaneRenderInput {
+                Some(PaneRenderInput {
                     rect: *rect,
-                    snapshot: snap,
+                    snapshot: &rt.cached_snapshot,
+                    snapshot_generation: *snap_gen,
                     focused: is_focused,
                     padding_x: pad_x,
                     padding_y: pad_y,
@@ -2338,6 +2482,7 @@ impl AetermApp {
                     cursor_style_override: cursor_override,
                     cursor_blink_visible: cursor_visible_now,
                     search_matches: if is_focused { &self.search_matches } else { &[] },
+                    search_version: self.search_version,
                     active_search_match: if is_focused {
                         self.search_active_idx
                     } else {
@@ -2354,12 +2499,9 @@ impl AetermApp {
                         || self
                             .dragging_scrollbar
                             .is_some_and(|d| d.pane_id == *pid),
-                    scrollbar_active: is_focused
-                        && self
-                            .last_scroll_activity_at
-                            .is_some_and(|t| t.elapsed() < SCROLLBAR_ACTIVE_WINDOW),
+                    scrollbar_active: is_focused && scrollbar_active_now,
                     scale_factor: scale,
-                }
+                })
             })
             .collect();
 
@@ -2367,7 +2509,7 @@ impl AetermApp {
             &gpu.device,
             &gpu.queue,
             surface_size,
-            &self.config.appearance.theme,
+            &self.resolved_palette,
             self.config.appearance.background_opacity,
             &render_inputs,
         );
@@ -2480,7 +2622,7 @@ impl AetermApp {
         if self.opts.smoke_test {
             self.smoke_frames += 1;
             if is_final_smoke_frame {
-                self.save_current_snapshot();
+                self.flush_snapshot_sync();
                 println!(
                     "AETERM_SMOKE_TEST_OK frames={} shells={} workspaces={} panes={} font={}",
                     self.smoke_frames,
@@ -2632,29 +2774,91 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             }
         }
 
-        if !self.panes.is_empty() && !self.opts.demo_sample {
-            let poll_due = self.last_activity_poll + ACTIVITY_POLL_INTERVAL;
-            if now >= poll_due {
-                self.poll_agent_activity();
+        // Exact silence timeout scheduling (replaces unconditional 350ms polling).
+        if !self.opts.demo_sample {
+            let mut silence_changed = false;
+            let mut earliest_silence: Option<Instant> = None;
+            let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+            for pid in pane_ids {
+                let due = if let Some(rt) = self.panes.get(&pid) {
+                    let mut act = rt.activity.lock();
+                    if let Some(d) = act.next_silence_deadline() {
+                        if now >= d {
+                            act.tick(now);
+                            None
+                        } else {
+                            Some(d)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(d) = due {
+                    earliest_silence = Some(earliest_silence.map_or(d, |cur| cur.min(d)));
+                }
+                if self.update_pane_attention(pid) {
+                    silence_changed = true;
+                }
+            }
+            if silence_changed {
+                if let Some(g) = &self.gpu {
+                    g.window.request_redraw();
+                }
+            }
+            if let Some(d) = earliest_silence {
+                next_deadline = Some(next_deadline.map_or(d, |cur| cur.min(d)));
+            }
+        }
+
+        // Fade out active scrollbar cleanly when SCROLLBAR_ACTIVE_WINDOW expires.
+        if let Some(t) = self.last_scroll_activity_at {
+            let due = t + SCROLLBAR_ACTIVE_WINDOW;
+            if now >= due {
+                self.last_scroll_activity_at = None;
                 if let Some(g) = &self.gpu {
                     g.window.request_redraw();
                 }
             } else {
-                next_deadline = Some(next_deadline.map_or(poll_due, |cur| cur.min(poll_due)));
+                next_deadline = Some(next_deadline.map_or(due, |cur| cur.min(due)));
+            }
+        }
+
+        // Debounced background snapshot persistence.
+        if let Some(dirty_at) = self.snapshot_dirty_since {
+            let due = dirty_at + SNAPSHOT_DEBOUNCE_INTERVAL;
+            if now >= due {
+                self.dispatch_snapshot_async();
+            } else {
+                next_deadline = Some(next_deadline.map_or(due, |cur| cur.min(due)));
             }
         }
 
         let any_running = self
             .panes
             .values()
-            .any(|rt| rt.activity.state() == AgentState::Running);
+            .any(|rt| rt.last_state == AgentState::Running);
         let minimized = self
             .gpu
             .as_ref()
             .is_some_and(|g| g.window.is_minimized().unwrap_or(false));
         if any_running && !minimized {
-            let pulse_due = now + RUNNING_PULSE_INTERVAL;
-            next_deadline = Some(next_deadline.map_or(pulse_due, |cur| cur.min(pulse_due)));
+            let due = *self
+                .next_running_pulse
+                .get_or_insert(now + RUNNING_PULSE_INTERVAL);
+            if now >= due {
+                let next_p = now + RUNNING_PULSE_INTERVAL;
+                self.next_running_pulse = Some(next_p);
+                if let Some(g) = &self.gpu {
+                    g.window.request_redraw();
+                }
+                next_deadline = Some(next_deadline.map_or(next_p, |cur| cur.min(next_p)));
+            } else {
+                next_deadline = Some(next_deadline.map_or(due, |cur| cur.min(due)));
+            }
+        } else {
+            self.next_running_pulse = None;
         }
 
         if let Some(deadline) = next_deadline {
@@ -2666,19 +2870,83 @@ impl ApplicationHandler<AppEvent> for AetermApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::PtyOutput(sid, data) => {
-                let target_pid = self.session_to_pane.get(&sid).copied();
-                if let Some(pid) = target_pid {
-                    if let Some(rt) = self.panes.get_mut(&pid) {
-                        rt.terminal.advance(&data);
-                        let oscs = rt.terminal.drain_osc_payloads();
-                        rt.activity.on_pty_output(&data, &oscs);
+            AppEvent::PtyBatchReady => {
+                self.pty_wakeup_pending.store(false, Ordering::Release);
+                let active_pane = self.active_pane_id();
+                let mut need_redraw = false;
+                let mut need_agent_sync = false;
+                let pane_ids: Vec<PaneId> = self.panes.keys().copied().collect();
+                for pid in pane_ids {
+                    let was_dirty = self
+                        .panes
+                        .get(&pid)
+                        .is_some_and(|rt| rt.output_dirty.swap(false, Ordering::AcqRel));
+                    if !was_dirty {
+                        continue;
                     }
-                    self.update_pane_attention(pid);
+                    let state_changed = self.update_pane_attention(pid);
+                    let (agent_changed, title_changed) = if let Some(rt) = self.panes.get_mut(&pid)
+                    {
+                        let agent_active = rt.activity.lock().is_agent_active();
+                        let a_chg = agent_active != rt.last_agent_active;
+                        if a_chg {
+                            rt.last_agent_active = agent_active;
+                            need_agent_sync = true;
+                        }
+                        let mut t_chg = false;
+                        if Some(pid) != active_pane {
+                            let live = rt.terminal.title();
+                            if live != rt.last_raw_osc_title {
+                                rt.last_raw_osc_title = live;
+                                t_chg = true;
+                            }
+                        }
+                        (a_chg, t_chg)
+                    } else {
+                        (false, false)
+                    };
+                    if Some(pid) == active_pane {
+                        need_redraw = true;
+                        self.reset_cursor_blink();
+                    } else if state_changed || agent_changed || title_changed {
+                        need_redraw = true;
+                    }
                 }
-                self.reset_cursor_blink();
-                if let Some(g) = &self.gpu {
-                    g.window.request_redraw();
+                if need_agent_sync {
+                    self.sync_agent_bg_worker();
+                }
+                if need_redraw {
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
+                }
+            }
+            AppEvent::HookEvents(events) => {
+                if self.apply_hook_events(events) {
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
+                }
+            }
+            AppEvent::AgentMetadataUpdates(updates) => {
+                if self.apply_metadata_updates(updates) {
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
+                }
+            }
+            AppEvent::WslShellsDiscovered(wsls) => {
+                let mut added = false;
+                for prof in wsls {
+                    if !self.shells.iter().any(|s| s.id == prof.id) {
+                        self.shells.push(prof);
+                        added = true;
+                    }
+                }
+                if added && self.ui_state.show_settings {
+                    if let Some(g) = &self.gpu {
+                        g.window.request_redraw();
+                    }
                 }
             }
             AppEvent::PtyExited(sid, code) => {
@@ -2695,6 +2963,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         );
                         rt.terminal.advance(msg.as_bytes());
                     }
+                    self.sync_agent_bg_worker();
                 }
                 if let Some(g) = &self.gpu {
                     g.window.request_redraw();
@@ -2709,6 +2978,8 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                 let new_cfg = *new_cfg;
                 let backdrop_changed =
                     new_cfg.appearance.backdrop != self.config.appearance.backdrop;
+                self.resolved_palette = new_cfg.appearance.theme.resolved_palette();
+                self.theme_version = self.theme_version.wrapping_add(1);
                 self.base_font_size = new_cfg.font.size;
                 self.config = new_cfg;
                 if let Some(g) = &self.gpu {
@@ -2853,7 +3124,7 @@ impl ApplicationHandler<AppEvent> for AetermApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.save_current_snapshot();
+                self.flush_snapshot_sync();
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
@@ -2892,8 +3163,9 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                                         rt.terminal.clear_selection();
                                         rt.terminal.scroll_to_bottom();
                                         let _ = self.pty.write(rt.session_id, text.as_bytes());
-                                        rt.activity.on_user_text(&text);
+                                        rt.activity.lock().on_user_text(&text);
                                         self.reset_cursor_blink();
+                                        self.sync_agent_bg_worker();
                                     }
                                 }
                             }
@@ -3342,20 +3614,33 @@ impl ApplicationHandler<AppEvent> for AetermApp {
                         rt.terminal.clear_selection();
                         rt.terminal.scroll_to_bottom();
                         let _ = self.pty.write(rt.session_id, &bytes);
-                        match input {
-                            KeyInput::Enter => rt.activity.on_user_submit(),
-                            KeyInput::Backspace => rt.activity.on_user_backspace(),
-                            KeyInput::Char('c') | KeyInput::Char('u') if mods.ctrl => {
-                                rt.activity.on_user_cancel();
+                        let mut agent_maybe_changed = false;
+                        {
+                            let mut act = rt.activity.lock();
+                            let was_agent = act.is_agent_active();
+                            match input {
+                                KeyInput::Enter => act.on_user_submit(),
+                                KeyInput::Backspace => act.on_user_backspace(),
+                                KeyInput::Char('c') | KeyInput::Char('u') if mods.ctrl => {
+                                    act.on_user_cancel();
+                                }
+                                KeyInput::Char(ch) if !mods.ctrl && !mods.alt => {
+                                    let mut buf = [0u8; 4];
+                                    act.on_user_text(ch.encode_utf8(&mut buf));
+                                }
+                                KeyInput::Text(ref s) if !mods.ctrl && !mods.alt => {
+                                    act.on_user_text(s);
+                                }
+                                _ => {}
                             }
-                            KeyInput::Char(ch) if !mods.ctrl && !mods.alt => {
-                                let mut buf = [0u8; 4];
-                                rt.activity.on_user_text(ch.encode_utf8(&mut buf));
+                            if act.is_agent_active() != was_agent
+                                || matches!(input, KeyInput::Enter)
+                            {
+                                agent_maybe_changed = true;
                             }
-                            KeyInput::Text(ref s) if !mods.ctrl && !mods.alt => {
-                                rt.activity.on_user_text(s);
-                            }
-                            _ => {}
+                        }
+                        if agent_maybe_changed {
+                            self.sync_agent_bg_worker();
                         }
                         self.reset_cursor_blink();
                     }
@@ -3364,6 +3649,11 @@ impl ApplicationHandler<AppEvent> for AetermApp {
             _ => {}
         }
     }
+}
+
+struct CursorSnapshotRef {
+    cursor: aeterm_core::CursorSnapshot,
+    rows: usize,
 }
 
 fn accumulate_scroll_lines(accum: &mut f32, delta_lines: f32) -> i32 {
@@ -4031,6 +4321,18 @@ mod tests {
         assert_eq!(
             scrollbar_offset_from_thumb_y(geom.track_top, geom.track_top, geom.track_h, geom.thumb_h, 300),
             300
+        );
+    }
+
+    #[test]
+    fn local_shell_discovery_is_non_empty_and_fast() {
+        let start = Instant::now();
+        let shells = discover_local_shells();
+        assert!(!shells.is_empty());
+        assert!(shells.iter().any(|s| s.kind == ShellKind::Cmd));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "local shell discovery should avoid slow external probes"
         );
     }
 }

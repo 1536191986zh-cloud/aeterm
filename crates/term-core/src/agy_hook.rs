@@ -264,6 +264,32 @@ pub fn handle_cli_codex_hook(event_override: Option<String>) {
     let _ = out.flush();
 }
 
+pub struct HookEventsWatcher {
+    _watcher: notify::RecommendedWatcher,
+}
+
+/// Watches `events_dir` for newly written hook event files without polling.
+/// Returns `None` if the OS directory watcher cannot be initialized.
+pub fn watch_hook_events_dir(
+    events_dir: &Path,
+    on_change: impl Fn() + Send + 'static,
+) -> Option<HookEventsWatcher> {
+    use notify::{Event, RecursiveMode, Watcher};
+    let _ = std::fs::create_dir_all(events_dir);
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        if let Ok(ev) = res {
+            if !ev.kind.is_access() {
+                on_change();
+            }
+        }
+    })
+    .ok()?;
+    watcher
+        .watch(events_dir, RecursiveMode::NonRecursive)
+        .ok()?;
+    Some(HookEventsWatcher { _watcher: watcher })
+}
+
 pub fn poll_hook_events(dir: &Path) -> Vec<AgyHookEvent> {
     if !dir.is_dir() {
         return Vec::new();

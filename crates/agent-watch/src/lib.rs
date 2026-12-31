@@ -1,5 +1,7 @@
-use regex::Regex;
+use regex::RegexSet;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -122,31 +124,61 @@ pub fn parse_osc_sequence(seq: &str) -> Option<OscSignal> {
     None
 }
 
+struct CompiledRules {
+    waiting: RegexSet,
+    error: RegexSet,
+    completed: RegexSet,
+}
+
+impl CompiledRules {
+    fn from_profile(profile: &AgentProfile) -> Self {
+        let compile = |patterns: &[String]| {
+            RegexSet::new(patterns).unwrap_or_else(|_| {
+                let valid: Vec<&str> = patterns
+                    .iter()
+                    .filter(|p| regex::Regex::new(p).is_ok())
+                    .map(String::as_str)
+                    .collect();
+                RegexSet::new(valid).expect("filtered regex patterns")
+            })
+        };
+        Self {
+            waiting: compile(&profile.waiting_patterns),
+            error: compile(&profile.error_patterns),
+            completed: compile(&profile.completed_patterns),
+        }
+    }
+}
+
+fn builtin_compiled_rules(id: &str) -> Option<Arc<CompiledRules>> {
+    static CACHE: OnceLock<HashMap<String, Arc<CompiledRules>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        let mut m = HashMap::new();
+        for p in builtin_profiles() {
+            m.insert(p.id.clone(), Arc::new(CompiledRules::from_profile(&p)));
+        }
+        m
+    });
+    map.get(id).cloned()
+}
+
 /// Minimal stateful tracker bridging OSC signals and regex/silence heuristics.
 pub struct AgentTracker {
     state: AgentState,
     last_output_at: Instant,
     silence_timeout: Duration,
-    waiting_regexes: Vec<Regex>,
-    error_regexes: Vec<Regex>,
-    completed_regexes: Vec<Regex>,
+    rules: Arc<CompiledRules>,
 }
 
 impl AgentTracker {
     pub fn from_profile(profile: &AgentProfile) -> Self {
-        let compile = |patterns: &[String]| {
-            patterns
-                .iter()
-                .filter_map(|p| Regex::new(p).ok())
-                .collect::<Vec<_>>()
-        };
+        let rules = builtin_compiled_rules(&profile.id)
+            .unwrap_or_else(|| Arc::new(CompiledRules::from_profile(profile)));
         Self {
             state: AgentState::Idle,
             last_output_at: Instant::now(),
             silence_timeout: Duration::from_millis(profile.silence_timeout_ms.max(500)),
-            waiting_regexes: compile(&profile.waiting_patterns),
-            error_regexes: compile(&profile.error_patterns),
-            completed_regexes: compile(&profile.completed_patterns),
+            rules,
         }
     }
 
@@ -175,11 +207,11 @@ impl AgentTracker {
 
     pub fn on_output_line(&mut self, line: &str) {
         self.last_output_at = Instant::now();
-        if self.waiting_regexes.iter().any(|r| r.is_match(line)) {
+        if self.rules.waiting.is_match(line) {
             self.state = AgentState::WaitingApproval;
-        } else if self.error_regexes.iter().any(|r| r.is_match(line)) {
+        } else if self.rules.error.is_match(line) {
             self.state = AgentState::Error;
-        } else if self.completed_regexes.iter().any(|r| r.is_match(line)) {
+        } else if self.rules.completed.is_match(line) {
             self.state = AgentState::Completed;
         } else {
             self.state = AgentState::Running;
@@ -194,6 +226,10 @@ impl AgentTracker {
         }
     }
 
+    pub fn next_silence_deadline(&self) -> Option<Instant> {
+        (self.state == AgentState::Running).then_some(self.last_output_at + self.silence_timeout)
+    }
+
     pub fn set_state(&mut self, state: AgentState) {
         self.state = state;
         self.last_output_at = Instant::now();
@@ -204,6 +240,7 @@ const MAX_INPUT_LINE_CHARS: usize = 512;
 const MAX_TITLE_CHARS: usize = 80;
 const MAX_COMMAND_CHARS: usize = 48;
 const MAX_RECENT_PROMPTS: usize = 5;
+const MAX_PTY_SCAN_TAIL_BYTES: usize = 4096;
 
 /// Extracts a concise, stable task title from a user prompt or command argument.
 /// Strips slash-command prefixes (e.g. `/grill-me`), skips pure confirmations, and
@@ -384,9 +421,24 @@ fn extract_inline_prompt(agent_id: &str, mut rest: &str) -> Option<String> {
     None
 }
 
-fn strip_ansi_to_lines(bytes: &[u8]) -> Vec<String> {
+fn utf8_safe_tail(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    let mut start = bytes.len() - max_bytes;
+    // Advance past any UTF-8 continuation bytes (10xx_xxxx) to avoid splitting a code point.
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    &bytes[start..]
+}
+
+fn strip_ansi_into(bytes: &[u8], out: &mut String) {
+    out.clear();
+    if out.capacity() > MAX_PTY_SCAN_TAIL_BYTES * 2 {
+        out.shrink_to(MAX_PTY_SCAN_TAIL_BYTES);
+    }
     let text = String::from_utf8_lossy(bytes);
-    let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
@@ -422,11 +474,6 @@ fn strip_ansi_to_lines(bytes: &[u8]) -> Vec<String> {
             out.push(ch);
         }
     }
-    out.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
 }
 
 fn looks_like_shell_prompt(line: &str) -> bool {
@@ -467,6 +514,7 @@ pub struct PaneActivityAnalyzer {
     active_command: Option<String>,
     agent_started_at: Option<SystemTime>,
     input_line_buf: String,
+    ansi_scratch: String,
     recent_user_prompts: Vec<String>,
     tracker: AgentTracker,
     last_prompt_at: Option<Instant>,
@@ -493,6 +541,7 @@ impl PaneActivityAnalyzer {
             active_command: None,
             agent_started_at: None,
             input_line_buf: String::new(),
+            ansi_scratch: String::new(),
             recent_user_prompts: Vec::new(),
             tracker: AgentTracker::from_profile(&agy_profile),
             last_prompt_at: None,
@@ -729,23 +778,33 @@ impl PaneActivityAnalyzer {
             }
         }
 
-        if bytes.is_empty() {
+        if bytes.is_empty() || (self.agent_id.is_none() && self.active_command.is_none()) {
             return;
         }
 
-        let lines = strip_ansi_to_lines(bytes);
-        if self.agent_id.is_some()
-            && lines.len() <= 2
-            && lines.iter().any(|l| looks_like_shell_prompt(l))
-        {
-            self.exit_agent_mode();
-            return;
-        }
+        let tail = utf8_safe_tail(bytes, MAX_PTY_SCAN_TAIL_BYTES);
+        strip_ansi_into(tail, &mut self.ansi_scratch);
 
-        if self.agent_id.is_some() || self.active_command.is_some() {
-            for line in lines {
-                self.tracker.on_output_line(&line);
+        if self.agent_id.is_some() {
+            let mut non_empty_count = 0usize;
+            let mut saw_shell_prompt = false;
+            for line in self.ansi_scratch.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                non_empty_count += 1;
+                if non_empty_count <= 2 && looks_like_shell_prompt(line) {
+                    saw_shell_prompt = true;
+                }
+                if non_empty_count > 2 {
+                    break;
+                }
             }
+            if non_empty_count <= 2 && saw_shell_prompt {
+                self.exit_agent_mode();
+                return;
+            }
+        }
+
+        for line in self.ansi_scratch.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            self.tracker.on_output_line(line);
         }
     }
 
@@ -831,6 +890,10 @@ impl PaneActivityAnalyzer {
 
     pub fn tick(&mut self, now: Instant) {
         self.tracker.tick(now);
+    }
+
+    pub fn next_silence_deadline(&self) -> Option<Instant> {
+        self.tracker.next_silence_deadline()
     }
 
     fn exit_agent_mode(&mut self) {
@@ -1146,5 +1209,32 @@ mod tests {
         assert!(a.is_agent_active());
         assert_eq!(a.suggested_title(), None);
         assert_eq!(a.agent_label(), Some("Codex"));
+    }
+
+    #[test]
+    fn bounded_tail_scan_ignores_stale_prefix_and_skips_idle_shell() {
+        let mut idle = PaneActivityAnalyzer::new();
+        idle.on_pty_output(b"error: should not trigger idle shell\r\n", &[]);
+        assert_eq!(idle.state(), AgentState::Idle);
+        assert_eq!(idle.next_silence_deadline(), None);
+
+        let mut active = PaneActivityAnalyzer::new();
+        active.on_user_text("agy\r");
+        let mut big = Vec::new();
+        big.extend_from_slice(b"Do you want to approve this? [y/n]\r\n");
+        while big.len() < MAX_PTY_SCAN_TAIL_BYTES + 2048 {
+            big.extend_from_slice(b"normal compiling output line 1234567890\r\n");
+        }
+        active.on_pty_output(&big, &[]);
+        assert_eq!(active.state(), AgentState::Running);
+        assert!(active.next_silence_deadline().is_some());
+
+        // Returning to a shell prompt in a large burst still exits cleanly when tail is prompt.
+        let mut burst_with_prompt = vec![b'x'; 2048];
+        burst_with_prompt.extend_from_slice(b"\r\n");
+        active.on_pty_output(&burst_with_prompt, &[]);
+        active.on_pty_output(b"\x1b[32mPS C:\\Projects\\aeterm>\x1b[0m", &[]);
+        assert!(!active.is_agent_active());
+        assert_eq!(active.state(), AgentState::Idle);
     }
 }

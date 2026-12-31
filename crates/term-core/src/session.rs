@@ -359,7 +359,7 @@ impl SessionProvider for LocalConPtyProvider {
         thread::Builder::new()
             .name(format!("aeterm-pty-read-{id}"))
             .spawn(move || {
-                let mut buf = vec![0u8; 8192];
+                let mut buf = vec![0u8; 65536];
                 loop {
                     let mut bytes_read: u32 = 0;
                     let ok = unsafe {

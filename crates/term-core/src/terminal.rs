@@ -1,4 +1,4 @@
-use crate::config::ThemeConfig;
+use crate::config::{ResolvedThemePalette, ThemeConfig};
 use crate::session::SessionId;
 use crate::snapshot::{sanitize_dir_path, SNAPSHOT_RESTORED_MARKER};
 use alacritty_terminal::event::{Event, EventListener};
@@ -11,6 +11,7 @@ use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use parking_lot::Mutex;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -85,6 +86,26 @@ pub struct RenderSnapshot {
     pub cwd: PathBuf,
 }
 
+impl Default for RenderSnapshot {
+    fn default() -> Self {
+        Self {
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            cursor: CursorSnapshot {
+                col: 0,
+                line: 0,
+                shape: CursorShapeSnapshot::Block,
+                visible: false,
+            },
+            display_offset: 0,
+            history_size: 0,
+            title: String::new(),
+            cwd: PathBuf::new(),
+        }
+    }
+}
+
 struct TermSize {
     cols: usize,
     rows: usize,
@@ -124,6 +145,7 @@ pub struct TermEventProxy {
     wakeup: WakeupFn,
     clipboard_store: ClipboardStoreFn,
     shared: Arc<Mutex<TermSharedState>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl EventListener for TermEventProxy {
@@ -131,11 +153,13 @@ impl EventListener for TermEventProxy {
         match event {
             Event::Title(title) => {
                 self.shared.lock().title = title;
+                self.generation.fetch_add(1, Ordering::Release);
                 (self.wakeup)();
             }
             Event::ResetTitle => {
                 let mut s = self.shared.lock();
                 s.title = s.default_title.clone();
+                self.generation.fetch_add(1, Ordering::Release);
                 (self.wakeup)();
             }
             // CRITICAL: Forward DSR / terminal queries back to ConPTY so PowerShell & TUIs never hang.
@@ -161,6 +185,7 @@ pub struct TerminalSession {
     term: Mutex<Term<TermEventProxy>>,
     processor: Mutex<Processor>,
     shared: Arc<Mutex<TermSharedState>>,
+    generation: Arc<AtomicU64>,
     cols: Mutex<usize>,
     rows: Mutex<usize>,
     osc_tail: Mutex<OscCwdScanner>,
@@ -303,11 +328,13 @@ impl TerminalSession {
             cwd,
             osc_payloads: Vec::new(),
         }));
+        let generation = Arc::new(AtomicU64::new(1));
         let proxy = TermEventProxy {
             pty_write,
             wakeup,
             clipboard_store,
             shared: Arc::clone(&shared),
+            generation: Arc::clone(&generation),
         };
         let config = TermConfig {
             scrolling_history: scrollback,
@@ -320,13 +347,25 @@ impl TerminalSession {
             term: Mutex::new(term),
             processor: Mutex::new(Processor::new()),
             shared,
+            generation,
             cols: Mutex::new(cols),
             rows: Mutex::new(rows),
             osc_tail: Mutex::new(OscCwdScanner::default()),
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
     pub fn advance(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let (new_cwd, payloads) = self.osc_tail.lock().feed(bytes);
         if new_cwd.is_some() || !payloads.is_empty() {
             let mut s = self.shared.lock();
@@ -344,6 +383,9 @@ impl TerminalSession {
         let mut proc_guard = self.processor.lock();
         let mut term_guard = self.term.lock();
         proc_guard.advance(&mut *term_guard, bytes);
+        drop(term_guard);
+        drop(proc_guard);
+        self.bump_generation();
     }
 
     pub fn drain_osc_payloads(&self) -> Vec<String> {
@@ -375,6 +417,7 @@ impl TerminalSession {
         *self.cols.lock() = cols;
         *self.rows.lock() = rows;
         self.term.lock().resize(TermSize { cols, rows });
+        self.bump_generation();
     }
 
     pub fn dimensions(&self) -> (usize, usize) {
@@ -395,41 +438,89 @@ impl TerminalSession {
 
     pub fn set_cwd(&self, cwd: PathBuf) {
         self.shared.lock().cwd = cwd;
+        self.bump_generation();
     }
 
     pub fn scroll_display(&self, delta: i32) {
-        self.term.lock().scroll_display(Scroll::Delta(delta));
+        if delta == 0 {
+            return;
+        }
+        let changed = {
+            let mut term = self.term.lock();
+            let before = term.grid().display_offset();
+            term.scroll_display(Scroll::Delta(delta));
+            term.grid().display_offset() != before
+        };
+        if changed {
+            self.bump_generation();
+        }
     }
 
     pub fn scroll_to_bottom(&self) {
-        self.term.lock().scroll_display(Scroll::Bottom);
+        let changed = {
+            let mut term = self.term.lock();
+            let before = term.grid().display_offset();
+            if before == 0 {
+                false
+            } else {
+                term.scroll_display(Scroll::Bottom);
+                term.grid().display_offset() != before
+            }
+        };
+        if changed {
+            self.bump_generation();
+        }
     }
 
     pub fn scroll_to_top(&self) {
-        self.term.lock().scroll_display(Scroll::Top);
+        let changed = {
+            let mut term = self.term.lock();
+            let before = term.grid().display_offset();
+            term.scroll_display(Scroll::Top);
+            term.grid().display_offset() != before
+        };
+        if changed {
+            self.bump_generation();
+        }
     }
 
     pub fn scroll_to_offset(&self, target_offset: usize) {
-        let mut term = self.term.lock();
-        let max_offset = term.grid().history_size();
-        let clamped = target_offset.min(max_offset);
-        let current = term.grid().display_offset();
-        let delta = clamped as i32 - current as i32;
-        if delta != 0 {
-            term.scroll_display(Scroll::Delta(delta));
+        let changed = {
+            let mut term = self.term.lock();
+            let max_offset = term.grid().history_size();
+            let clamped = target_offset.min(max_offset);
+            let current = term.grid().display_offset();
+            let delta = clamped as i32 - current as i32;
+            if delta != 0 {
+                term.scroll_display(Scroll::Delta(delta));
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.bump_generation();
         }
     }
 
     pub fn scroll_to_line(&self, target_line: i32) {
-        let mut term = self.term.lock();
-        let rows = term.screen_lines() as i32;
-        let max_offset = term.grid().history_size() as i32;
-        // Desired offset puts `target_line` near the middle of the viewport.
-        let desired = (rows / 2 - target_line).clamp(0, max_offset);
-        let current = term.grid().display_offset() as i32;
-        let delta = desired - current;
-        if delta != 0 {
-            term.scroll_display(Scroll::Delta(delta));
+        let changed = {
+            let mut term = self.term.lock();
+            let rows = term.screen_lines() as i32;
+            let max_offset = term.grid().history_size() as i32;
+            // Desired offset puts `target_line` near the middle of the viewport.
+            let desired = (rows / 2 - target_line).clamp(0, max_offset);
+            let current = term.grid().display_offset() as i32;
+            let delta = desired - current;
+            if delta != 0 {
+                term.scroll_display(Scroll::Delta(delta));
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.bump_generation();
         }
     }
 
@@ -498,19 +589,40 @@ impl TerminalSession {
         let offset = term.grid().display_offset() as i32;
         let point = Point::new(Line(row as i32 - offset), Column(col));
         term.selection = Some(Selection::new(kind, point, side));
+        drop(term);
+        self.bump_generation();
     }
 
     pub fn update_selection(&self, col: usize, row: usize, side: Side) {
-        let mut term = self.term.lock();
-        let offset = term.grid().display_offset() as i32;
-        let point = Point::new(Line(row as i32 - offset), Column(col));
-        if let Some(sel) = term.selection.as_mut() {
-            sel.update(point, side);
+        let updated = {
+            let mut term = self.term.lock();
+            let offset = term.grid().display_offset() as i32;
+            let point = Point::new(Line(row as i32 - offset), Column(col));
+            if let Some(sel) = term.selection.as_mut() {
+                sel.update(point, side);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.bump_generation();
         }
     }
 
     pub fn clear_selection(&self) {
-        self.term.lock().selection = None;
+        let cleared = {
+            let mut term = self.term.lock();
+            if term.selection.is_some() {
+                term.selection = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.bump_generation();
+        }
     }
 
     pub fn has_selection(&self) -> bool {
@@ -639,6 +751,24 @@ impl TerminalSession {
     }
 
     pub fn snapshot(&self, theme: &ThemeConfig) -> RenderSnapshot {
+        let mut snap = RenderSnapshot::default();
+        self.snapshot_into(&theme.resolved_palette(), &mut snap);
+        snap
+    }
+
+    /// Populates `out` in-place using a precomputed palette to avoid per-frame hex parsing
+    /// and heap reallocations.
+    pub fn snapshot_into(&self, palette: &ResolvedThemePalette, out: &mut RenderSnapshot) {
+        let default_fg = palette.foreground;
+        let default_bg = palette.background;
+        let sel_bg = palette.selection_bg;
+        let blank_cell = RenderCell {
+            ch: ' ',
+            fg: default_fg,
+            bg: default_bg,
+            flags: CellFlags::default(),
+        };
+
         let term = self.term.lock();
         let history_size = term.grid().history_size();
         let content = term.renderable_content();
@@ -648,19 +778,13 @@ impl TerminalSession {
         let display_offset = content.display_offset;
         let selection = content.selection;
 
-        let default_fg = theme.foreground_rgb();
-        let default_bg = theme.background_rgb();
-        let sel_bg = theme.selection_bg_rgb();
-
-        let mut cells = vec![
-            RenderCell {
-                ch: ' ',
-                fg: default_fg,
-                bg: default_bg,
-                flags: CellFlags::default(),
-            };
-            cols * rows
-        ];
+        let total = cols * rows;
+        if out.cells.len() == total {
+            out.cells.fill(blank_cell);
+        } else {
+            out.cells.clear();
+            out.cells.resize(total, blank_cell);
+        }
 
         for indexed in content.display_iter {
             let row_idx = (indexed.point.line.0 + display_offset as i32) as isize;
@@ -672,8 +796,24 @@ impl TerminalSession {
             let cell = indexed.cell;
             let flags = cell.flags;
 
-            let mut fg = resolve_color(cell.fg, colors, theme, true);
-            let mut bg = resolve_color(cell.bg, colors, theme, false);
+            let selected = selection
+                .as_ref()
+                .is_some_and(|sel| sel.contains(indexed.point));
+
+            if flags.is_empty()
+                && !selected
+                && cell.fg == Color::Named(NamedColor::Foreground)
+                && cell.bg == Color::Named(NamedColor::Background)
+            {
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                if ch != ' ' {
+                    out.cells[idx].ch = ch;
+                }
+                continue;
+            }
+
+            let mut fg = resolve_color(cell.fg, colors, palette, true);
+            let mut bg = resolve_color(cell.bg, colors, palette, false);
 
             if flags.contains(Flags::DIM) {
                 fg = [
@@ -685,15 +825,11 @@ impl TerminalSession {
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
-
-            let selected = selection
-                .as_ref()
-                .is_some_and(|sel| sel.contains(indexed.point));
             if selected {
                 bg = sel_bg;
             }
 
-            cells[idx] = RenderCell {
+            out.cells[idx] = RenderCell {
                 ch: if cell.c == '\0' { ' ' } else { cell.c },
                 fg,
                 bg,
@@ -725,22 +861,23 @@ impl TerminalSession {
             CursorShape::Beam => CursorShapeSnapshot::Beam,
             CursorShape::HollowBlock => CursorShapeSnapshot::HollowBlock,
         };
+        drop(term);
 
         let shared = self.shared.lock();
-        RenderSnapshot {
-            cols,
-            rows,
-            cells,
-            cursor: CursorSnapshot {
-                col: cursor_point.column.0.min(cols.saturating_sub(1)),
-                line: cursor_line.max(0) as usize,
-                shape,
-                visible,
-            },
-            display_offset,
-            history_size,
-            title: shared.title.clone(),
-            cwd: shared.cwd.clone(),
+        out.cols = cols;
+        out.rows = rows;
+        out.cursor = CursorSnapshot {
+            col: cursor_point.column.0.min(cols.saturating_sub(1)),
+            line: cursor_line.max(0) as usize,
+            shape,
+            visible,
+        };
+        out.display_offset = display_offset;
+        out.history_size = history_size;
+        out.title.clear();
+        out.title.push_str(&shared.title);
+        if out.cwd != shared.cwd {
+            out.cwd = shared.cwd.clone();
         }
     }
 }
@@ -764,7 +901,12 @@ fn strip_line_col_suffix(s: &str) -> &str {
     cur
 }
 
-fn resolve_color(color: Color, colors: &Colors, theme: &ThemeConfig, is_fg: bool) -> [u8; 3] {
+fn resolve_color(
+    color: Color,
+    colors: &Colors,
+    palette: &ResolvedThemePalette,
+    is_fg: bool,
+) -> [u8; 3] {
     match color {
         Color::Spec(Rgb { r, g, b }) => [r, g, b],
         Color::Indexed(idx) => {
@@ -772,7 +914,7 @@ fn resolve_color(color: Color, colors: &Colors, theme: &ThemeConfig, is_fg: bool
                 return [r, g, b];
             }
             if (idx as usize) < 16 {
-                return theme.ansi_rgb(idx as usize);
+                return palette.ansi[idx as usize];
             }
             xterm_256_color(idx)
         }
@@ -781,34 +923,34 @@ fn resolve_color(color: Color, colors: &Colors, theme: &ThemeConfig, is_fg: bool
                 return [r, g, b];
             }
             match named {
-                NamedColor::Foreground => theme.foreground_rgb(),
-                NamedColor::Background => theme.background_rgb(),
-                NamedColor::Cursor => theme.cursor_rgb(),
-                NamedColor::Black => theme.ansi_rgb(0),
-                NamedColor::Red => theme.ansi_rgb(1),
-                NamedColor::Green => theme.ansi_rgb(2),
-                NamedColor::Yellow => theme.ansi_rgb(3),
-                NamedColor::Blue => theme.ansi_rgb(4),
-                NamedColor::Magenta => theme.ansi_rgb(5),
-                NamedColor::Cyan => theme.ansi_rgb(6),
-                NamedColor::White => theme.ansi_rgb(7),
-                NamedColor::BrightBlack => theme.ansi_rgb(8),
-                NamedColor::BrightRed => theme.ansi_rgb(9),
-                NamedColor::BrightGreen => theme.ansi_rgb(10),
-                NamedColor::BrightYellow => theme.ansi_rgb(11),
-                NamedColor::BrightBlue => theme.ansi_rgb(12),
-                NamedColor::BrightMagenta => theme.ansi_rgb(13),
-                NamedColor::BrightCyan => theme.ansi_rgb(14),
-                NamedColor::BrightWhite => theme.ansi_rgb(15),
+                NamedColor::Foreground => palette.foreground,
+                NamedColor::Background => palette.background,
+                NamedColor::Cursor => palette.cursor,
+                NamedColor::Black => palette.ansi[0],
+                NamedColor::Red => palette.ansi[1],
+                NamedColor::Green => palette.ansi[2],
+                NamedColor::Yellow => palette.ansi[3],
+                NamedColor::Blue => palette.ansi[4],
+                NamedColor::Magenta => palette.ansi[5],
+                NamedColor::Cyan => palette.ansi[6],
+                NamedColor::White => palette.ansi[7],
+                NamedColor::BrightBlack => palette.ansi[8],
+                NamedColor::BrightRed => palette.ansi[9],
+                NamedColor::BrightGreen => palette.ansi[10],
+                NamedColor::BrightYellow => palette.ansi[11],
+                NamedColor::BrightBlue => palette.ansi[12],
+                NamedColor::BrightMagenta => palette.ansi[13],
+                NamedColor::BrightCyan => palette.ansi[14],
+                NamedColor::BrightWhite => palette.ansi[15],
                 NamedColor::DimForeground => {
-                    let c = theme.foreground_rgb();
+                    let c = palette.foreground;
                     [(c[0] * 2 / 3), (c[1] * 2 / 3), (c[2] * 2 / 3)]
                 }
                 _ => {
                     if is_fg {
-                        theme.foreground_rgb()
+                        palette.foreground
                     } else {
-                        theme.background_rgb()
+                        palette.background
                     }
                 }
             }
@@ -1016,5 +1158,32 @@ mod tests {
         assert_eq!(link.target, LinkTarget::Path(file.clone()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_into_reuses_buffer_and_tracks_generation() {
+        let session = make_test_session(40, 6);
+        let palette = ThemeConfig::obsidian().resolved_palette();
+        let g0 = session.generation();
+        let mut snap = RenderSnapshot::default();
+        session.snapshot_into(&palette, &mut snap);
+        assert_eq!(snap.cells.len(), 40 * 6);
+        let ptr_before = snap.cells.as_ptr();
+
+        // No-op operations must not bump generation.
+        session.scroll_display(0);
+        session.scroll_to_bottom();
+        session.clear_selection();
+        assert_eq!(session.generation(), g0);
+
+        session.advance(b"hello world\r\n");
+        let g1 = session.generation();
+        assert!(g1 > g0);
+
+        session.snapshot_into(&palette, &mut snap);
+        assert_eq!(snap.cells.as_ptr(), ptr_before, "cells Vec must be reused");
+        assert_eq!(snap.cells[0].ch, 'h');
+        assert_eq!(snap.cells[0].fg, palette.foreground);
+        assert_eq!(snap.cells[0].bg, palette.background);
     }
 }

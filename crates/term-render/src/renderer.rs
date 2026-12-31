@@ -1,7 +1,7 @@
 use crate::atlas::{CellMetrics, GlyphAtlas, ATLAS_SIZE};
 use crate::box_drawing::box_drawing_primitives;
 use aeterm_core::{
-    CursorShapeSnapshot, FontConfig, Rect, RenderSnapshot, SearchMatch, ThemeConfig,
+    CursorShapeSnapshot, FontConfig, Rect, RenderSnapshot, ResolvedThemePalette, SearchMatch,
 };
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -27,6 +27,7 @@ struct QuadInstance {
 pub struct PaneRenderInput<'a> {
     pub rect: Rect,
     pub snapshot: &'a RenderSnapshot,
+    pub snapshot_generation: u64,
     pub focused: bool,
     pub padding_x: f32,
     pub padding_y: f32,
@@ -34,11 +35,113 @@ pub struct PaneRenderInput<'a> {
     pub cursor_style_override: Option<CursorShapeSnapshot>,
     pub cursor_blink_visible: bool,
     pub search_matches: &'a [SearchMatch],
+    pub search_version: u64,
     pub active_search_match: Option<usize>,
     pub hovered_link: Option<(i32, usize, usize)>,
     pub scrollbar_hover: bool,
     pub scrollbar_active: bool,
     pub scale_factor: f32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LastPreparedKey {
+    viewport_size: [u32; 2],
+    palette: ResolvedThemePalette,
+    opacity_bits: u32,
+    atlas_epoch: u64,
+    rect_bits: [u32; 4],
+    pad_bits: [u32; 2],
+    scale_bits: u32,
+    snapshot_generation: u64,
+    focused: bool,
+    cursor_style_override: Option<CursorShapeSnapshot>,
+    cursor_blink_visible: bool,
+    preedit_text: String,
+    preedit_cursor: Option<(usize, usize)>,
+    search_version: u64,
+    active_search_match: Option<usize>,
+    hovered_link: Option<(i32, usize, usize)>,
+    scrollbar_hover: bool,
+    scrollbar_active: bool,
+}
+
+impl LastPreparedKey {
+    fn from_single_pane(
+        viewport_size: [u32; 2],
+        palette: &ResolvedThemePalette,
+        opacity: f32,
+        atlas_epoch: u64,
+        pane: &PaneRenderInput<'_>,
+    ) -> Self {
+        let (preedit_text, preedit_cursor) = pane
+            .preedit
+            .filter(|(s, _)| !s.is_empty())
+            .map(|(s, c)| (s.to_owned(), c))
+            .unwrap_or_default();
+        Self {
+            viewport_size,
+            palette: *palette,
+            opacity_bits: opacity.to_bits(),
+            atlas_epoch,
+            rect_bits: [
+                pane.rect.x.to_bits(),
+                pane.rect.y.to_bits(),
+                pane.rect.width.to_bits(),
+                pane.rect.height.to_bits(),
+            ],
+            pad_bits: [pane.padding_x.to_bits(), pane.padding_y.to_bits()],
+            scale_bits: pane.scale_factor.to_bits(),
+            snapshot_generation: pane.snapshot_generation,
+            focused: pane.focused,
+            cursor_style_override: pane.cursor_style_override,
+            cursor_blink_visible: pane.cursor_blink_visible,
+            preedit_text,
+            preedit_cursor,
+            search_version: pane.search_version,
+            active_search_match: pane.active_search_match,
+            hovered_link: pane.hovered_link,
+            scrollbar_hover: pane.scrollbar_hover,
+            scrollbar_active: pane.scrollbar_active,
+        }
+    }
+
+    fn matches_single_pane(
+        &self,
+        viewport_size: [u32; 2],
+        palette: &ResolvedThemePalette,
+        opacity: f32,
+        atlas_epoch: u64,
+        pane: &PaneRenderInput<'_>,
+    ) -> bool {
+        let (pre_s, pre_c) = pane
+            .preedit
+            .filter(|(s, _)| !s.is_empty())
+            .unwrap_or(("", None));
+        self.viewport_size == viewport_size
+            && self.palette == *palette
+            && self.opacity_bits == opacity.to_bits()
+            && self.atlas_epoch == atlas_epoch
+            && self.rect_bits
+                == [
+                    pane.rect.x.to_bits(),
+                    pane.rect.y.to_bits(),
+                    pane.rect.width.to_bits(),
+                    pane.rect.height.to_bits(),
+                ]
+            && self.pad_bits == [pane.padding_x.to_bits(), pane.padding_y.to_bits()]
+            && self.scale_bits == pane.scale_factor.to_bits()
+            && self.snapshot_generation == pane.snapshot_generation
+            && self.focused == pane.focused
+            && self.cursor_style_override == pane.cursor_style_override
+            && self.cursor_blink_visible == pane.cursor_blink_visible
+            && self.preedit_text == pre_s
+            && self.preedit_cursor == pre_c
+            && self.search_version == pane.search_version
+            && self.active_search_match == pane.active_search_match
+            && self.hovered_link == pane.hovered_link
+            && self.scrollbar_hover == pane.scrollbar_hover
+            && self.scrollbar_active == pane.scrollbar_active
+    }
 }
 
 struct PaneBatch {
@@ -56,6 +159,10 @@ pub struct TerminalRenderer {
     atlas: GlyphAtlas,
     batches: Vec<PaneBatch>,
     scratch: Vec<QuadInstance>,
+    bg_scratch: Vec<QuadInstance>,
+    fg_scratch: Vec<QuadInstance>,
+    last_prepared: Option<LastPreparedKey>,
+    prepare_cache_hits: u64,
 }
 
 impl TerminalRenderer {
@@ -242,7 +349,15 @@ impl TerminalRenderer {
             atlas,
             batches: Vec::new(),
             scratch: Vec::with_capacity(4096),
+            bg_scratch: Vec::with_capacity(1024),
+            fg_scratch: Vec::with_capacity(4096),
+            last_prepared: None,
+            prepare_cache_hits: 0,
         }
+    }
+
+    pub fn prepare_cache_hits(&self) -> u64 {
+        self.prepare_cache_hits
     }
 
     pub fn metrics(&self) -> CellMetrics {
@@ -258,7 +373,11 @@ impl TerminalRenderer {
     }
 
     pub fn update_font(&mut self, font_config: FontConfig, scale_factor: f32) -> bool {
-        self.atlas.update_font(font_config, scale_factor)
+        let changed = self.atlas.update_font(font_config, scale_factor);
+        if changed {
+            self.last_prepared = None;
+        }
+        changed
     }
 
     pub fn prepare(
@@ -266,12 +385,26 @@ impl TerminalRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         viewport_size: [u32; 2],
-        theme: &ThemeConfig,
+        palette: &ResolvedThemePalette,
         opacity: f32,
         panes: &[PaneRenderInput<'_>],
     ) {
         let vw = viewport_size[0].max(1);
         let vh = viewport_size[1].max(1);
+        let atlas_epoch = self.atlas.epoch();
+
+        // Single-pane cache fast-path: if nothing affecting terminal quads changed and no
+        // atlas update is pending, reuse the already-uploaded uniform and instance buffers.
+        if panes.len() == 1 && !self.batches.is_empty() {
+            if let Some(ref key) = self.last_prepared {
+                if key.matches_single_pane([vw, vh], palette, opacity, atlas_epoch, &panes[0]) {
+                    self.flush_dirty_atlas(queue);
+                    self.prepare_cache_hits += 1;
+                    return;
+                }
+            }
+        }
+
         queue.write_buffer(
             &self.uniform_buf,
             0,
@@ -285,10 +418,11 @@ impl TerminalRenderer {
         self.batches.clear();
 
         let metrics = self.atlas.metrics();
-        let default_bg = theme.background_rgb();
-        let cursor_col_rgb = theme.cursor_rgb();
+        let default_bg = palette.background;
+        let cursor_col_rgb = palette.cursor;
         let bg_alpha = opacity.clamp(0.15, 1.0);
         let fg_default_alpha = 1.0_f32;
+        let sel_alpha = if palette.is_light { 0.85 } else { 0.92 };
 
         for pane in panes {
             let sx = (pane.rect.x.max(0.0).floor() as u32).min(vw);
@@ -312,36 +446,91 @@ impl TerminalRenderer {
                 rgba(default_bg, bg_alpha),
             ));
 
-            // Cell backgrounds first
+            // Single-pass cell bucketing: bg quads go to bg_scratch, glyphs/decorations to fg_scratch.
+            self.bg_scratch.clear();
+            self.fg_scratch.clear();
             let cols = pane.snapshot.cols;
             let rows = pane.snapshot.rows;
-            let sel_alpha = if theme.is_light() { 0.85 } else { 0.92 };
+            let max_py = pane.rect.y + pane.rect.height;
             for r in 0..rows {
                 let py = origin_y + r as f32 * metrics.height;
-                if py > pane.rect.y + pane.rect.height {
+                if py > max_py {
                     break;
                 }
-                for c in 0..cols {
-                    let cell = pane.snapshot.cells[r * cols + c];
+                let row_slice = &pane.snapshot.cells[r * cols..(r + 1) * cols];
+                for (c, &cell) in row_slice.iter().enumerate() {
+                    let px = origin_x + c as f32 * metrics.width;
+                    let cell_w = if cell.flags.wide {
+                        metrics.width * 2.0
+                    } else {
+                        metrics.width
+                    };
+
                     if cell.bg != default_bg || cell.flags.selected {
-                        let px = origin_x + c as f32 * metrics.width;
-                        let cw = if cell.flags.wide {
-                            metrics.width * 2.0
-                        } else {
-                            metrics.width
-                        };
-                        self.scratch.push(solid(
+                        self.bg_scratch.push(solid(
                             px,
                             py,
-                            cw,
+                            cell_w,
                             metrics.height,
                             rgba(cell.bg, if cell.flags.selected { sel_alpha } else { 0.95 }),
+                        ));
+                    }
+
+                    if cell.flags.wide_spacer {
+                        continue;
+                    }
+                    let fg = rgba(cell.fg, fg_default_alpha);
+
+                    if cell.ch != ' ' {
+                        if let Some(prims) = box_drawing_primitives(cell.ch) {
+                            for prim in prims {
+                                self.fg_scratch.push(solid(
+                                    px + prim.x * cell_w,
+                                    py + prim.y * metrics.height,
+                                    (prim.w * cell_w).max(1.0),
+                                    (prim.h * metrics.height).max(1.0),
+                                    fg,
+                                ));
+                            }
+                        } else if let Some(entry) = self.atlas.get_or_rasterize(
+                            cell.ch,
+                            cell.flags.bold,
+                            cell.flags.italic,
+                            cell.flags.wide,
+                        ) {
+                            self.fg_scratch.push(QuadInstance {
+                                pos: [px + entry.offset[0], py + entry.offset[1]],
+                                size: entry.size,
+                                uv_min: entry.uv_min,
+                                uv_max: entry.uv_max,
+                                color: fg,
+                                mode: if entry.is_color { 2 } else { 1 },
+                            });
+                        }
+                    }
+
+                    if cell.flags.underline {
+                        self.fg_scratch.push(solid(
+                            px,
+                            py + metrics.height - 2.0,
+                            cell_w,
+                            1.0,
+                            fg,
+                        ));
+                    }
+                    if cell.flags.strikeout {
+                        self.fg_scratch.push(solid(
+                            px,
+                            py + metrics.height * 0.52,
+                            cell_w,
+                            1.0,
+                            fg,
                         ));
                     }
                 }
             }
 
-            // Search match highlights
+            // Search match highlights sit above cell backgrounds and below glyphs.
             let display_offset = pane.snapshot.display_offset as i32;
             for (idx, m) in pane.search_matches.iter().enumerate() {
                 let vis_row = m.line + display_offset;
@@ -357,76 +546,12 @@ impl TerminalRenderer {
                 } else {
                     [0.96, 0.80, 0.25, 0.30]
                 };
-                self.scratch.push(solid(px, py, w.max(metrics.width), metrics.height, col));
+                self.bg_scratch
+                    .push(solid(px, py, w.max(metrics.width), metrics.height, col));
             }
 
-            // Glyphs, geometric box-drawing, underlines & strikeouts
-            for r in 0..rows {
-                let py = origin_y + r as f32 * metrics.height;
-                if py > pane.rect.y + pane.rect.height {
-                    break;
-                }
-                for c in 0..cols {
-                    let cell = pane.snapshot.cells[r * cols + c];
-                    if cell.flags.wide_spacer {
-                        continue;
-                    }
-                    let px = origin_x + c as f32 * metrics.width;
-                    let cell_w = if cell.flags.wide {
-                        metrics.width * 2.0
-                    } else {
-                        metrics.width
-                    };
-                    let fg = rgba(cell.fg, fg_default_alpha);
-
-                    if cell.ch != ' ' {
-                        if let Some(prims) = box_drawing_primitives(cell.ch) {
-                            for prim in prims {
-                                self.scratch.push(solid(
-                                    px + prim.x * cell_w,
-                                    py + prim.y * metrics.height,
-                                    (prim.w * cell_w).max(1.0),
-                                    (prim.h * metrics.height).max(1.0),
-                                    fg,
-                                ));
-                            }
-                        } else if let Some(entry) = self.atlas.get_or_rasterize(
-                            cell.ch,
-                            cell.flags.bold,
-                            cell.flags.italic,
-                            cell.flags.wide,
-                        ) {
-                            self.scratch.push(QuadInstance {
-                                pos: [px + entry.offset[0], py + entry.offset[1]],
-                                size: entry.size,
-                                uv_min: entry.uv_min,
-                                uv_max: entry.uv_max,
-                                color: fg,
-                                mode: if entry.is_color { 2 } else { 1 },
-                            });
-                        }
-                    }
-
-                    if cell.flags.underline {
-                        self.scratch.push(solid(
-                            px,
-                            py + metrics.height - 2.0,
-                            cell_w,
-                            1.0,
-                            fg,
-                        ));
-                    }
-                    if cell.flags.strikeout {
-                        self.scratch.push(solid(
-                            px,
-                            py + metrics.height * 0.52,
-                            cell_w,
-                            1.0,
-                            fg,
-                        ));
-                    }
-                }
-            }
+            self.scratch.extend_from_slice(&self.bg_scratch);
+            self.scratch.extend_from_slice(&self.fg_scratch);
 
             // Cursor
             let active_preedit = pane
@@ -510,7 +635,7 @@ impl TerminalRenderer {
                                 size: entry.size,
                                 uv_min: entry.uv_min,
                                 uv_max: entry.uv_max,
-                                color: rgba(theme.foreground_rgb(), 1.0),
+                                color: rgba(palette.foreground, 1.0),
                                 mode: if entry.is_color { 2 } else { 1 },
                             });
                         }
@@ -583,7 +708,7 @@ impl TerminalRenderer {
                 };
                 let bar_x = pane.rect.x + pane.rect.width - bar_w - margin_right;
                 if pane.scrollbar_hover {
-                    let track_col = if theme.is_light() {
+                    let track_col = if palette.is_light {
                         [0.0, 0.0, 0.0, 0.06]
                     } else {
                         [1.0, 1.0, 1.0, 0.08]
@@ -603,7 +728,7 @@ impl TerminalRenderer {
                 } else {
                     0.28
                 };
-                let bar_col = if theme.is_light() {
+                let bar_col = if palette.is_light {
                     [0.0, 0.0, 0.0, bar_alpha]
                 } else {
                     [1.0, 1.0, 1.0, bar_alpha]
@@ -620,27 +745,7 @@ impl TerminalRenderer {
             }
         }
 
-        if let Some(pixels) = self.atlas.take_dirty_pixels() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(ATLAS_SIZE * 4),
-                    rows_per_image: Some(ATLAS_SIZE),
-                },
-                wgpu::Extent3d {
-                    width: ATLAS_SIZE,
-                    height: ATLAS_SIZE,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        self.flush_dirty_atlas(queue);
 
         if self.scratch.len() > self.instance_capacity {
             self.instance_capacity = self.scratch.len().next_power_of_two();
@@ -653,6 +758,48 @@ impl TerminalRenderer {
         }
         if !self.scratch.is_empty() {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.scratch));
+        }
+
+        // Atlas may have cleared and bumped epoch during rasterization; record post-prepare epoch.
+        let post_epoch = self.atlas.epoch();
+        if panes.len() == 1 && !self.batches.is_empty() {
+            self.last_prepared = Some(LastPreparedKey::from_single_pane(
+                [vw, vh],
+                palette,
+                opacity,
+                post_epoch,
+                &panes[0],
+            ));
+        } else {
+            self.last_prepared = None;
+        }
+    }
+
+    fn flush_dirty_atlas(&mut self, queue: &wgpu::Queue) {
+        if let Some(u) = self.atlas.take_dirty_upload() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: u.x,
+                        y: u.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                u.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(u.bytes_per_row),
+                    rows_per_image: Some(u.height),
+                },
+                wgpu::Extent3d {
+                    width: u.width,
+                    height: u.height,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
     }
 

@@ -61,3 +61,8 @@ winit = "0.30.13"
 aeterm-core = { path = "crates/term-core" }
 aeterm-render = { path = "crates/term-render" }
 aeterm-agent-watch = { path = "crates/agent-watch" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
